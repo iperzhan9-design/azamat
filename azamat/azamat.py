@@ -243,6 +243,8 @@ class Assistant:
         self.actions.score = score
         self.inside = inside.Inside(self)
         self.last_item = ""
+        self.newer = 0  # номер вышедшей новой версии
+        self.woke_at = time.time()  # когда к нам обращались
         self.open_with = open_first
 
     def talk(self, action):
@@ -255,6 +257,8 @@ class Assistant:
     def handle(self, text, opener=open_first):
         self.open_with = opener
         woke, command = split_wake(text, self.wake)
+        if woke:
+            self.woke_at = time.time()
         if self.brain.chatting and not woke:
             self.talk(lambda say: self.brain.handle(command, say) or self.brain.reply(command, say))
             return True
@@ -324,6 +328,9 @@ class Assistant:
             self.follow_until = time.time() + 15
             self.actions.system.say("Да, открыл папку %s. Скажите номер, что в ней открыть." % os.path.basename(self.last_folder.rstrip("\\/"))
                                     if self.last_folder else "Нет, папку я пока не открывал.")
+            return True
+        if command == "какая у тебя версия":
+            self.actions.system.say("У меня версия " + VERSION)
             return True
         if command == "что в папке":
             return self.tell_folder()
@@ -420,6 +427,8 @@ class Assistant:
 
     def sure(self, command):
         """Точно ли это команда, которую помощник умеет выполнять."""
+        if re.match(r"(?:открой|зайди|зайди в|перейди в) \S{3,}", command) and self.inside.messenger():
+            return True  # Телеграм перед глазами: это название чата
         if self.inside.sure(command) or self.last_item and AGAIN.match(command):
             return True
         if self.wants_track(command) or (self.listed and NUMBERED.search(command)):
@@ -704,6 +713,32 @@ class Assistant:
         except Exception as error:
             print("Не всё нашёл на диске:", error)
 
+    def watch_updates(self):
+        """Сам узнаёт о новой версии. Одну и ту же версию сам пробует только один раз."""
+        time.sleep(15)
+        while True:
+            try:
+                number = updater.newer(VERSION)
+                if number and not updater.tried(number):
+                    self.newer = number
+            except Exception as error:
+                print("Проверка обновлений:", error)
+            time.sleep(300)
+
+    def self_update(self):
+        """True, если обновился и пора перезапуститься. Во время работы и музыки не мешает."""
+        now = time.time()
+        if (not self.newer or self.playing or self.brain.chatting or now - self.woke_at < 45
+                or now < max(self.waiting_until, self.follow_until)):
+            return False
+        updater.mark(self.newer)
+        self.newer = 0
+        if updater.update(VERSION) != "new":
+            return False
+        self.actions.system.say_wait("Вышла исправленная версия. Обновляюсь.")
+        self.restart = True
+        return True
+
     def fix(self):
         """Проверяет себя и берёт исправленную версию, если она есть. False: надо перезапуститься."""
         say = self.actions.system
@@ -856,6 +891,9 @@ def listen(assistant):
         print("Если играет громкая музыка: нажмите F9 и скажите команду без имени.")
         while True:
             data = audio.get()
+            if assistant.newer and assistant.self_update():
+                assistant.brain.stop()
+                return
             if key_pressed() and time.time() > assistant.waiting_until - 13:
                 print("Слушаю команду (F9)...")
                 assistant.waiting_until = time.time() + 15
@@ -908,7 +946,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "10"
+VERSION = "11"
 
 
 def only_one():
@@ -946,7 +984,9 @@ def main():
         voice.prepare()
     else:
         threading.Thread(target=voice.prepare, daemon=True).start()
-    assistant.actions.system.say(tasks.greeting(config.get("owner", "")))
+    updated = "Я обновился, теперь версия %s. " % VERSION if os.path.exists(updater.FLAG) else ""
+    assistant.actions.system.say(updated + tasks.greeting(config.get("owner", "")))
+    threading.Thread(target=assistant.watch_updates, daemon=True).start()
     extras.start(assistant.actions.system.say)
     channel.watch(assistant.actions.system.say)
     health.watch(assistant.actions.system.say)

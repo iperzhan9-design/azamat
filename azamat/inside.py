@@ -6,6 +6,7 @@ import urllib.parse
 
 import extras
 import items
+import names
 
 MESSENGERS = {"телеграм": "telegram", "ватсап": "whatsapp"}
 NAMED = re.compile(r"(?:^| )(?:в |на |во )?(?:(телегр\w*|телег[еуа]|тг)|(ват ?сап\w*|вац ?ап\w*|вот ?сап\w*))(?= |$)")
@@ -22,7 +23,7 @@ PRESS = re.compile(r"^(?:нажми|нажать|нажимай|кликни|щ�
 SCROLL = re.compile(r"^(?:листай|прокрути|пролистай|крути)(?: \w+)? (вниз|вверх)$|^(?:листай|прокрути|пролистай)$")
 GRID = re.compile(r"^(?:покажи|открой|включи) (?:сетку|сетка|цифры|числа|номера)$")
 HERE = re.compile(r"(?:^| )(?:там|здесь|тут|внутри)(?= |$)")
-AWAY = re.compile(r"\b(?:интернет\w*|гугл\w*|ю ?т[ую]б\w*|папк\w*)\b")
+AWAY = re.compile(r"\b(?:интернет\w*|гугл\w*|папк\w*)\b|(?:^|\s)(?:на|в|по) ю ?т[ую]б\w*")
 ENTER, ESC, DOWN, UP = 0x0D, 0x1B, 0x28, 0x26
 KEYS = {"энтер": [ENTER], "интер": [ENTER], "ввод": [ENTER], "пробел": [0x20], "назад": [ESC], "эскейп": [ESC], "отмена": [ESC],
         "отмену": [ESC], "таб": [9], "вниз": [DOWN], "вверх": [UP], "влево": [0x25], "вправо": [0x27],
@@ -231,7 +232,7 @@ class Inside:
                              + urllib.parse.quote(value))
             self.system.say("Ищу " + value)
             return
-        window = self.search(value, app)
+        window = self.search(names.variants(value, translit)[0] if app and value else value, app)
         if not window:
             return
         if app:
@@ -242,22 +243,40 @@ class Inside:
             self.system.say("Ищу " + value)
 
     def do_chat(self, value, app):
-        name = self.enter(value, app)
+        name, _ = self.enter(value, app)
         if name:
             self.system.say("Открыл чат " + name)
-        elif name is not None:
-            self.system.say("Открываю %s. Проверьте, тот ли чат." % value)
+
+    def chat_title(self, app):
+        """Название открытого сейчас чата из заголовка окна."""
+        window = self.window(app)
+        title = re.sub(r"^\(\d+\) |\s*[–—-]?\s*\(\d+\)$", "", window[1]).strip() if window else ""
+        title = re.sub(r"\s+[–—-]\s+(?:telegram|whatsapp).*$", "", title, flags=re.I)
+        return "" if title.lower() in ("telegram", "whatsapp", "telegram desktop") else title
 
     def enter(self, value, app):
-        """Открывает чат. Возвращает его название, если оно совпало; пустую строку, если не ясно; None, если не вышло."""
-        if not self.search(value, app):
-            return None
-        time.sleep(2)  # Телеграм ищет и в интернете
-        self.system.press([ENTER])
-        time.sleep(1)
-        window = self.window(app)
-        title = re.split(r" [–—-] |\(\d+\)$", re.sub(r"^\(\d+\) ", "", window[1]))[0].strip() if window else ""
-        return title if title.lower() not in ("", "telegram", "whatsapp") and best_button(value, [(0, 0, title)]) else ""
+        """Ищет чат разными написаниями и проверяет заголовок окна. Возвращает (название, совпало ли целиком)."""
+        value = re.sub(r"^(?:чат|канал|группу|группа|диалог|переписку|бота) ", "", value)
+        if not self.get(app):
+            return None, False
+        tries = names.variants(value, translit)
+        self.system.say("Ищу чат.")
+        for query in tries:
+            print("Ищу чат:", query)
+            if not self.search(query, app):
+                return None, False
+            time.sleep(1.8)  # Телеграм ищет и в интернете
+            self.system.press([ENTER])
+            time.sleep(0.8)
+            title = self.chat_title(app)
+            same = names.compare(value, title, translit)
+            if same:
+                return title, same == 2
+        self.search(tries[0], app)
+        self.found_at = time.time()
+        self.a.actions.problem = "Чат с названием «%s» не открылся. Я искал: %s." % (value, ", ".join(tries))
+        self.system.say("Чат %s сам не нашёл. Посмотрите список слева. Если он там, скажите: открой первый, или второй." % value)
+        return None, False
 
     def do_message(self, value, app):
         """«Зайди в группу ... и напиши ...»: пишет сам, а отправляет после слова «отправь»."""
@@ -265,20 +284,17 @@ class Inside:
         now = re.search(r" и (?:отправь|отправить)$", text)
         if now:
             text = text[:now.start()]
-        name = self.enter(chat, app)
-        if name is None:
-            return
+        name, exact = self.enter(chat, app)
+        if not name:
+            return  # не тот чат: ничего не пишем
         self.system.type_text(text[:1].upper() + text[1:])
         self.written_at = time.time()
-        exact = name and all(best_button(w, [(0, 0, chat)]) for w in re.findall(r"\w{3,}", name.lower().replace("ё", "е")))
         if now and exact:
             self.written_at = 0
             self.system.press([ENTER])
             self.system.say("Отправил в чат %s: %s" % (name, text))
-        elif name:
-            self.system.say("Написал в чат %s: %s. Чтобы отправить, скажите: отправь." % (name, text))
         else:
-            self.system.say("Написал: %s. Посмотрите, тот ли чат. Если тот, скажите: отправь." % text)
+            self.system.say("Написал в чат %s: %s. Чтобы отправить, скажите: отправь." % (name, text))
 
     def do_result(self, number, app):
         if self.get(app):
@@ -286,8 +302,13 @@ class Inside:
                 self.system.press([DOWN])
                 time.sleep(0.1)
             self.system.press([ENTER])
+            time.sleep(0.8)
+            title = self.chat_title(app) if app else ""
+            if app and not title:
+                self.system.say("Не открылось. Скажите: покажи сетку, и назовите число, куда нажать.")
+                return
             self.found_at = 0
-            self.system.say("Открываю.")
+            self.system.say("Открыл чат " + title if title else "Открываю.")
 
     def do_write(self, value, app):
         if self.get(app):

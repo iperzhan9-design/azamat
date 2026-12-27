@@ -69,3 +69,32 @@ def update(current, fetch=get):
     except (OSError, ValueError, KeyError, SyntaxError, zipfile.BadZipFile) as error:
         print("Обновление:", error)
         return "error"
+
+
+TRIED = os.path.join(HERE, "tried.txt")
+
+
+def newer(current, fetch=get):
+    """Номер новой версии или 0."""
+    try:
+        number = int(json.loads(fetch("version.json").decode("utf-8"))["version"])
+    except (OSError, ValueError, KeyError):
+        return 0
+    return number if number > int(current) else 0
+
+
+def tried(number):
+    """Эту версию уже ставили сами. Если она упала и вернулась старая, второй раз сами не ставим."""
+    try:
+        with open(TRIED, encoding="utf-8") as f:
+            return str(number) in f.read().split()
+    except OSError:
+        return False
+
+
+def mark(number):
+    try:
+        with open(TRIED, "a", encoding="utf-8") as f:
+            f.write("%s\n" % number)
+    except OSError:
+        pass
