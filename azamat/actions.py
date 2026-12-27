@@ -12,6 +12,7 @@ import channel
 import extras
 import health
 import tasks
+import tune
 import voice
 import windows
 
@@ -33,6 +34,8 @@ HELP_SCREEN = """
   найди в интернете рецепт плова / найди на ютубе психология
   как компьютер / сколько места на диске / сделай скриншот
   когда я скажу танки открой калькулятор   (выучит новую команду)
+  покажи ненужные файлы, потом: удали второе (в корзину, переспросит) / очисти корзину / настрой себя
+  установи программу капкат / говори быстрее / поменяй голос на женский / включайся вместе с компьютером
   научись <название>, потом команды по одной, в конце: готово      (выучит целую задачу)
   когда я скажу работа открой хром потом открой телеграм / чему ты научился / забудь задачу работа
   начни диктовку ... конец диктовки / открой диктовку
@@ -112,6 +115,22 @@ class System:
 
     def clipboard(self):
         return windows.clipboard()
+
+    def recycle(self, path):
+        return windows.recycle(path)
+
+    def empty_bin(self):
+        return windows.empty_bin()
+
+    def winget(self, args):
+        return tune.winget(args)
+
+    def autostart(self, on):
+        try:
+            return subprocess.call(["powershell", "-NoProfile", "-Command", tune.SHORTCUT], timeout=60, creationflags=tune.HIDE,
+                                   env=dict(os.environ, AZAMAT_ON="1" if on else "0", AZAMAT_HOME=tune.HERE)) == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
     def buttons(self):
         return windows.buttons()

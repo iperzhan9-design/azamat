@@ -229,6 +229,25 @@ def parse_buttons(text):
                 continue
     return found
 
+def recycle(path):
+    """Убирает файл или папку в корзину. True, если их больше нет на месте."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Operation(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("func", wintypes.UINT), ("source", ctypes.c_void_p), ("to", ctypes.c_void_p),
+                    ("flags", ctypes.c_ushort), ("aborted", wintypes.BOOL), ("names", ctypes.c_void_p), ("title", ctypes.c_void_p)]
+    text = ctypes.create_unicode_buffer(os.path.abspath(path) + "\0")  # список путей кончается двумя нулями
+    # 0x40 в корзину, 0x10 без вопроса, 0x4 без окна, 0x400 без окон об ошибках, 0x4000 спросить, если в корзину не помещается
+    job = Operation(None, 3, ctypes.cast(text, ctypes.c_void_p), None, 0x40 | 0x10 | 0x4 | 0x400 | 0x4000, False, None, None)
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(job))
+    return code == 0 and not job.aborted and not os.path.exists(path)
+
+
+def empty_bin():
+    import ctypes
+    return ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 7) == 0
+
 
 _grid = None
 

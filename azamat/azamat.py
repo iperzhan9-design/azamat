@@ -13,6 +13,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import channel
+import clean
 import dictate
 import extras
 from brain import Brain
@@ -25,6 +26,7 @@ import places
 import saved
 import skills
 import tasks
+import tune
 import understand
 import updater
 import voice
@@ -262,7 +264,14 @@ class Assistant:
         self.skills = skills.Skills(self, config)
         self.dictation = dictate.Dictation(self)
         self.world = world.World(self, config)
+        self.clean = clean.Clean(self)
+        self.tune = tune.Tune(self, config)
+        self.unknown_at = 0
         self.actions.more_channels = self.saved_channels
+
+    @staticmethod
+    def best(name, known):
+        return best_program(name, known, 0.75)
 
     def saved_channels(self):
         """Ютуб-каналы, которые запомнили голосом: «запомни ссылку как второй канал»."""
@@ -270,7 +279,7 @@ class Assistant:
 
     def does_more(self, command):
         """Команды из новых разделов: погода, новости, перевод, диктовка, будильник, план."""
-        return bool(self.world.mine(command) or dictate.START.match(command) or re.match(r"^(?:открой|покажи) (?:мою |последнюю )?диктовку$", command)
+        return bool(self.world.mine(command) or self.clean.mine(command) or self.tune.mine(command) or dictate.START.match(command) or re.match(r"^(?:открой|покажи) (?:мою |последнюю )?диктовку$", command)
                     or extras.ALARM.match(command) or tasks.PLAN.match(command) or BRAIN.match(command))
 
     def talk(self, action):
@@ -371,7 +380,7 @@ class Assistant:
         self.last_said, self.actions.problem = said, ""
         if BRAIN.match(said):
             return self.install_brain()
-        if self.dictation.handle(said, opener) or self.world.handle(said) or self.day_plan(said):
+        if self.dictation.handle(said, opener) or self.world.handle(said) or self.clean.handle(said) or self.tune.handle(said) or self.day_plan(said):
             return True
         if self.saved.handle(said, opener) or self.inside.handle(said) or self.named_song(said, opener):
             return True
@@ -923,6 +932,8 @@ class Assistant:
 
     def self_update(self):
         """True, если обновился и пора перезапуститься. Во время работы и музыки не мешает."""
+        if self.dictation.on or self.skills.recording() or self.skills.running() or self.clean.showing():
+            return False  # не перебиваем диктовку, обучение и уборку
         now = time.time()
         if (not self.newer or self.playing or self.brain.chatting or now - self.woke_at < 45
                 or self.working() or now < max(self.waiting_until, self.follow_until)):
@@ -958,14 +969,16 @@ class Assistant:
     def unknown(self, said):
         self.actions.problem = "Я не понял слова: %s. Повторите чуть медленнее." % said
         self.follow_until = time.time() + 12  # повторить можно сразу, без имени
-        self.actions.system.say("Я услышал: %s. Повторите, пожалуйста." % " ".join(said.split()[:8]))
+        self.actions.system.say("Я услышал: %s. Такой команды не знаю. Повторите, или научите: скажите, это значит, и что сделать." % " ".join(said.split()[:8]))
+        self.follow_until = self.unknown_at = time.time() + 40
         print("Не понял:", said)
-        print("Можно научить: «Азамат, это значит открой ютуб»")
+        print("Можно научить: «это значит открой хром потом открой телеграм»")
         self.remember(said)
 
     def remember(self, said):
         """Непонятое копится в файле, чтобы потом добавить эти команды."""
         self.last_unknown = said
+        self.unknown_at = time.time()
         try:
             with open(os.path.join(HERE, "ne_ponyal.txt"), "a", encoding="utf-8") as f:
                 f.write(said + "\n")
@@ -1182,7 +1195,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "15"
+VERSION = "16"
 
 
 def only_one():

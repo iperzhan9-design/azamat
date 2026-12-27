@@ -13,6 +13,8 @@ RECORD = re.compile(r"^(?:научись|научи себя|учись|выуч
 LEARN_WORD = re.compile(r"^(?:научись|научи себя|учись|выучи)\b|^(?:запомни|новая|создай)(?: новую)? (?:задач|команд)")
 WHEN = re.compile(r"^(?:запомни )?(?:когда|если) (?:я )?(?:тебе )?(?:скажу|говорю|попрошу) (.+)$")
 MEANS = re.compile(r"^(?:запомни )?(?:слово|слова|фраза|фразу) (.+?) (?:это )?(?:значит|означает) (.+)$")
+THIS = re.compile(r"^(?:(?:если|когда) я (?:тебе )?(?:говорю|скажу) (?:эту команду|это|так|такое)|(?:при|по) этой команде|на эту команду|это значит|это означает|"
+                  r"эта команда значит)(?: (?:то|ты|что|тогда|должен|будешь|делай|сделай|надо|нужно))* (.+)$")
 NEXT = re.compile(r" (?:а |и )?(?:потом|затем|после этого|дальше) ")
 LIST = re.compile(r"^(?:чему ты (?:научился|научилась)|что ты выучил|что ты умеешь сам|(?:какие|покажи) (?:мои )?(?:задачи|команды)(?: ты)?(?: выучил| знаешь)?)$")
 FORGET = re.compile(r"^(?:забудь|удали|разучись)(?: делать)? (?:задачу |команду )?(.+)$")
@@ -20,7 +22,7 @@ SHOW = re.compile(r"^(?:что делает|покажи|как ты делае�
 DONE = re.compile(r"^(?:готово|все готово|все|это все|конец|сохрани|запомни|закончил|закончили|хватит)$")
 DROP = re.compile(r"^(?:отмена|отмени|не надо|забудь|стоп)$")
 BACK = re.compile(r"^(?:убери|удали|отмени) (?:последн\w+|последний шаг|этот шаг)$")
-DO = re.compile(r"^(?:сделай|выполни|выполняй|начни|запусти|включи|делай|давай) (?:задачу |команду )?")
+DO = re.compile(r"^(?:сделай|открой|выполни|выполняй|начни|запусти|включи|делай|давай) (?:задачу |команду )?")
 NEVER = ("да", "нет", "стоп", "хватит", "готово", "выключись", "отмена")
 
 
@@ -60,6 +62,7 @@ class Skills:
 
     def mine(self, command):
         return bool(self.name is not None or LEARN_WORD.match(command) or WHEN.match(command) or MEANS.match(command)
+                    or THIS.match(command) and self.a.last_unknown
                     or LIST.match(command) or SHOW.match(command) or self.find(command))
 
     def run(self, name, opener):
@@ -168,6 +171,19 @@ class Skills:
         say = self.a.actions.system.say
         if self.inside():
             return False
+        this, missed = THIS.match(command), self.a.last_unknown
+        if this and missed and time.time() - self.a.unknown_at < 300:  # объясняет команду, которую я только что не понял
+            steps = [s.strip() for s in NEXT.split(this.group(1)) if s.strip()]
+            if len(steps) == 1 and command.startswith("это значит"):
+                return False  # одна команда: запоминается как другое название
+            if all(self.can(s) for s in steps):
+                self.a.last_unknown = ""
+                self.save(missed, steps)
+                if missed in self.known:
+                    self.run(missed, opener)
+            else:
+                say("Не все слова понял. Скажите, например: это значит открой хром, потом открой телеграм.")
+            return True
         when = WHEN.match(command)
         if when:
             found = self.split(when.group(1))
@@ -206,6 +222,8 @@ class Skills:
         if LEARN_WORD.match(command):
             name = (RECORD.match(command).group(1) or "") if RECORD.match(command) else ""
             name = re.sub(r"^(?:делать|мою|мне|что) ", "", name)
+            if name in ("", "этому", "это", "этой", "эту") and self.a.last_unknown and time.time() - self.a.unknown_at < 120:
+                name, self.a.last_unknown = self.a.last_unknown, ""  # «научись» сразу после непонятой команды
             self.name, self.steps, self.until = name, [], time.time() + 300
             say("Учу: %s. Говорите команды по одной. В конце скажите: готово." % name if name else "Как назвать эту задачу?")
             return True

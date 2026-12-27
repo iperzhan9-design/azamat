@@ -22,6 +22,7 @@ HIDE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ENGINE_URL = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"
 VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/{0}/medium/ru_RU-{0}-medium.onnx"
 _lock = threading.Lock()
+speed = 1.0  # больше: медленнее
 _piper = None
 _used = 0.0
 _broken = False
@@ -160,7 +161,7 @@ def _start():
     with open(os.path.join(FOLDER, "piper_error.txt"), "wb") as errors:
         _piper = subprocess.Popen(
             [EXE, "--model", "voice.onnx", "--espeak_data", os.path.join("piper", "espeak-ng-data"),
-             "--json-input", "--output_dir", "."],
+             "--json-input", "--output_dir", ".", "--length_scale", str(speed)],
             cwd=FOLDER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, creationflags=HIDE)
     _lines = queue.Queue()
     threading.Thread(target=_reader, args=(_piper, _lines), daemon=True).start()
