@@ -75,6 +75,10 @@ def real(path):
     """Куда ведёт ярлык. Для обычной папки возвращает её саму."""
     if not path.lower().endswith(".lnk"):
         return path
+    import items
+    found = items.target(path)
+    if found and os.path.exists(found):
+        return found
     import subprocess
     script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
               "(New-Object -ComObject WScript.Shell).CreateShortcut($env:AZAMAT_LNK).TargetPath")
@@ -256,7 +260,8 @@ def desktop_files(home=None):
     return found
 
 
-MEDIA = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".wma", ".aac", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv")
+MEDIA = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".oga", ".opus", ".wma", ".aac", ".aif", ".aiff", ".amr", ".mid", ".ape", ".m4b",
+         ".3gp", ".mpg", ".mpeg", ".ts", ".flv", ".m4v", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv")
 
 
 def natural(name):
