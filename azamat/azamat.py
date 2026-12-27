@@ -54,8 +54,12 @@ def load_config():
     if not os.path.exists(path):  # файл настроек потерялся: создаём заново
         with open(path, "w", encoding="utf-8") as f:
             json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
-    with open(path, encoding="utf-8-sig") as f:
-        config = json.load(f)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            config = json.load(f)
+    except ValueError:  # файл настроек испорчен: откладываем его и берём обычные настройки
+        os.replace(path, path + ".bad")
+        return load_config()
     for part, extra in (("aliases", DEFAULT_CONFIG["aliases"]), ("aliases", MORE_ALIASES), ("close", DEFAULT_CONFIG["close"])):
         for key, value in extra.items():
             config.setdefault(part, {}).setdefault(key, value)
@@ -466,7 +470,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "5"
+VERSION = "6"
 
 
 def only_one():
@@ -519,5 +523,35 @@ def main():
         os._exit(updater.RESTART)
 
 
+def crashed(error):
+    """Вместо страшного текста: записать причину, попробовать взять исправленную версию или доставить библиотеки."""
+    import traceback
+    text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    try:
+        with open(os.path.join(HERE, "error.txt"), "w", encoding="utf-8") as f:
+            f.write("Версия %s\n%s" % (VERSION, text))
+    except OSError:
+        pass
+    voice.stop()
+    if isinstance(error, ImportError):
+        print("Не хватает библиотеки. Сейчас доставлю.")
+        return 43
+    if channel.online() and updater.update(VERSION) == "new":
+        print("Нашёл исправленную версию, перезапускаюсь.")
+        return updater.RESTART
+    print("\nАзамат остановился. Причина записана в файл error.txt, пришлите его.")
+    print("Коротко:", type(error).__name__, error)
+    if type(error).__name__ == "PortAudioError" or "device" in str(error).lower():
+        print("Похоже, Windows не видит микрофон. Подключите его и запустите снова.")
+    return 1
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except Exception as error:
+        code = crashed(error)
+        sys.stdout.flush()
+        os._exit(code)
