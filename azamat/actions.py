@@ -34,6 +34,9 @@ HELP_SCREEN = """
   как компьютер / сколько места на диске / сделай скриншот
   когда я скажу танки открой калькулятор   (выучит новую команду)
   открой папку <любое название> / покажи папки / открой папку номер три
+  зайди в телеграм в группу новости и напиши привет / отправь
+  найди в телеграме Айгерим / открой первый
+  нажми на настройки / покажи сетку, потом: нажми двенадцать / листай вниз
   открой папку музыка / поставь пятую музыку / открой третий файл / закрой папку
   поставь музыку (с ютуба) / закрой ютуб / закрой лишние программы
   исправь свои ошибки   (сам скачает исправленную версию)
@@ -62,6 +65,12 @@ KEYS = {  # фраза: (клавиши Windows, сколько раз)
 }
 
 
+PLAYERS = {"wmplayer.exe", "music.ui.exe", "video.ui.exe", "vlc.exe", "aimp.exe", "winamp.exe", "mpc-hc.exe", "mpc-hc64.exe",
+           "mpc-be.exe", "mpc-be64.exe", "potplayermini.exe", "potplayermini64.exe", "kmplayer.exe", "kmplayer64.exe",
+           "foobar2000.exe", "microsoft.media.player.exe", "itunes.exe", "gom.exe"}
+PLAYER_TITLES = ("groove", "музыка", "кино и тв", "movies", "медиаплеер", "проигрыватель", "media player")
+
+
 class System:
     """Всё, что реально трогает Windows."""
 
@@ -83,6 +92,21 @@ class System:
 
     def close_tab(self, hwnd, fits):
         return windows.close_tab(hwnd, fits)
+
+    def front(self, hwnd):
+        return windows.front(hwnd)
+
+    def type_text(self, text):
+        windows.type_text(text)
+
+    def click(self, x, y, pixels=False):
+        windows.click(x, y, pixels)
+
+    def buttons(self):
+        return windows.buttons()
+
+    def grid(self, columns, rows):
+        return windows.grid(columns, rows)
 
     def first_video(self, query):
         return channel.first_video(query)
@@ -155,6 +179,7 @@ class Actions:
         self.system = system
         self.close_map = close_map
         self.pending = None  # (что подтвердить, до какого времени)
+        self.local_song = ""  # какой файл с компьютера сейчас играет
         self.problem = ""  # почему не вышла прошлая команда
 
     def close(self, words):
@@ -225,6 +250,20 @@ class Actions:
         if not found:
             self.problem = "Среди открытых окон нет похожего названия. Скажите: закрой окно, и я закрою то, что сверху."
         say("Закрываю." if found else "Не нашёл открытую программу " + target)
+
+    def stop_music(self):
+        """Закрывает проигрыватель, а если музыка играет в браузере, ставит её на паузу."""
+        stem = os.path.splitext(self.local_song)[0].lower()
+        for hwnd, title, exe in self.system.windows():
+            name = title.lower()
+            if (exe.lower() in PLAYERS or stem and stem in name and exe.lower() != "explorer.exe"
+                    or exe.lower() == "applicationframehost.exe" and any(t in name for t in PLAYER_TITLES)):
+                self.system.close(hwnd)
+                self.local_song = ""
+                self.system.say("Выключил музыку.")
+                return
+        self.local_song = ""
+        self.system.press([0xB3])
 
     def close_except(self, keep):
         """«Закрой лишние программы, кроме ...»: сначала называет, что закроет, и переспрашивает."""
@@ -310,6 +349,9 @@ class Actions:
         if command in ("отмени выключение", "отмени перезагрузку"):
             self.system.run(["shutdown", "/a"])
             say("Отменил.")
+            return True
+        if command == "выключи музыку":
+            self.stop_music()
             return True
         if words[0] in ("закрой", "закрыть"):
             self.close(words[1:])

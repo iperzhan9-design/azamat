@@ -24,6 +24,8 @@ def walk(top, depth, found):
         try:
             if not item.is_dir(follow_symlinks=False):
                 continue
+            if getattr(item.stat(follow_symlinks=False), "st_reparse_tag", 0) == 0xA0000003:
+                continue  # старые скрытые ссылки Windows вроде «Моя музыка»: внутрь не пускают
         except OSError:
             continue
         if item.name.lower() in SKIP or item.name.startswith((".", "$")) or len(found) > 30000:

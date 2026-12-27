@@ -33,7 +33,8 @@ def ordinal(word):
 def parse(text):
     """(номер, музыка ли, лишние слова) или None. Номер -1 значит последний."""
     words = text.split()
-    if not any(VERB.match(w) for w in words) or re.search(r"\b(?:ю ?т[ую]б|когда|таймер|громкост|звук)", text):
+    here = re.search(r"\bэт\w+ (?:папк\w*|\w+ есть)\b", text) and not re.search(r"\b(?:закр|что|сколько|какая|какие)", text)
+    if not here and not any(VERB.match(w) for w in words) or re.search(r"\b(?:ю ?т[ую]б|когда|таймер|громкост|звук)", text):
         return None
     number, used = 0, set()
     for i, word in enumerate(words):
@@ -55,7 +56,8 @@ def parse(text):
             value, j = extras.number(words, i)
             if value and (i and THING.match(words[i - 1]) and words[i - 1].startswith("номер")
                           or i and MUSIC.match(words[i - 1]) or j < len(words) and MUSIC.match(words[j])
-                          or i and words[i - 1].startswith(("файл", "строк", "строч"))):
+                          or i and words[i - 1].startswith(("файл", "строк", "строч", "раздел", "пункт", "элемент", "позици", "запис"))
+                          or here and j == len(words)):
                 number, used = value, set(range(i, j))
                 break
     if not number:

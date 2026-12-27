@@ -113,3 +113,112 @@ def close_tab(hwnd, fits):
             return True
         keys(0x11, 0x09)  # Ctrl+Tab
     return False
+
+
+def type_text(text):
+    """Печатает текст в активном окне, раскладка клавиатуры не важна."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Key(ctypes.Structure):
+        _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+    class Mouse(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("data", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+
+    class Either(ctypes.Union):
+        _fields_ = [("key", Key), ("mouse", Mouse)]
+
+    class Input(ctypes.Structure):
+        _fields_ = [("kind", wintypes.DWORD), ("data", Either)]
+
+    send = ctypes.WinDLL("user32", use_last_error=True).SendInput
+    send.argtypes = [wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int]
+    raw = text.encode("utf-16-le")
+    for i in range(0, len(raw), 2):
+        for flags in (4, 6):  # нажать и отпустить символ
+            one = Input(1, Either(key=Key(0, int.from_bytes(raw[i:i + 2], "little"), flags, 0, 0)))
+            send(1, ctypes.byref(one), ctypes.sizeof(Input))
+        time.sleep(0.01)
+
+
+def click(x, y, pixels=False):
+    """Щелчок мышкой. x и y: доли экрана от 0 до 1 или точки экрана."""
+    user = _api()[2]
+    if pixels:
+        user.SetProcessDPIAware()
+    else:
+        x, y = x * user.GetSystemMetrics(0), y * user.GetSystemMetrics(1)
+    user.SetCursorPos(int(x), int(y))
+    time.sleep(0.1)
+    user.mouse_event(2, 0, 0, 0, 0)
+    user.mouse_event(4, 0, 0, 0, 0)
+
+
+BUTTONS = r"""
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [Windows.Automation.AutomationElement]
+$top = $A::FromHandle([IntPtr][long]$env:AZAMAT_HWND)
+$ask = New-Object Windows.Automation.CacheRequest
+$ask.Add($A::NameProperty); $ask.Add($A::BoundingRectangleProperty); $ask.Add($A::IsOffscreenProperty)
+$on = $ask.Activate()
+$all = $top.FindAll([Windows.Automation.TreeScope]::Descendants,
+  (New-Object Windows.Automation.PropertyCondition($A::IsOffscreenProperty, $false)))
+$on.Dispose()
+foreach ($e in $all) {
+  $r = $e.Cached.BoundingRectangle; $n = $e.Cached.Name
+  if ($n -and $r.Width -gt 0 -and $r.Height -gt 0) {
+    '{0}|{1}|{2}' -f [int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2), ($n -replace '[\r\n|]', ' ')
+  }
+}
+"""
+
+
+def buttons():
+    """Подписанные кнопки и ссылки активного окна: [(x, y, подпись)]."""
+    import subprocess
+    hwnd = _api()[2].GetForegroundWindow()
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", BUTTONS], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=25, creationflags=0x08000000,
+                             env=dict(os.environ, AZAMAT_HWND=str(hwnd))).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_buttons(out.decode("utf-8", "replace"))
+
+
+def parse_buttons(text):
+    found = []
+    for line in text.lstrip("\ufeff").splitlines():
+        part = line.strip().split("|", 2)
+        if len(part) == 3 and part[2].strip():
+            try:
+                found.append((int(part[0]), int(part[1]), part[2].strip()))
+            except ValueError:
+                continue
+    return found
+
+
+_grid = None
+
+
+def grid(columns, rows):
+    """Показать сетку с числами. grid(0, 0) убирает её."""
+    global _grid
+    import subprocess
+    import sys
+    if _grid and _grid.poll() is None:
+        _grid.kill()
+        _grid.wait()
+        time.sleep(0.2)
+    _grid = None
+    if not columns:
+        return True
+    here = os.path.dirname(os.path.abspath(__file__))
+    _grid = subprocess.Popen([sys.executable, os.path.join(here, "grid.py"), str(columns), str(rows)],
+                             stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    time.sleep(1.2)
+    return _grid.poll() is None

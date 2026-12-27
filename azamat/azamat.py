@@ -16,6 +16,7 @@ import extras
 from brain import Brain
 import health
 import learn
+import inside
 import items
 import places
 import tasks
@@ -29,6 +30,7 @@ VERBS = ("открой", "открыть", "зайди", "зайти", "запу
 FILLERS = ("в", "во", "на", "мне", "игру", "игра", "программу", "приложение", "пожалуйста", "так", "а", "ну")
 NUMBERED = re.compile(r"\bпапку (?:под )?номер (.+)$|\bномер (.+)$")
 BROWSER_WORDS = set("гугл гугле гугла хром хроме браузер браузере интернет интернете сайт новую вкладку через".split())
+AGAIN = re.compile(r"^(?:поставь|включи|открой|запусти)(?: на)? (?:его|ее|него|нее|это|эту)$")
 MEANT = re.compile(r"^(?:это значит|это означает|я имел в виду|имел в виду) (?:что )?(?:ты должен |надо |нужно )?(.+)$")
 FOLDER = re.compile(r"^открой (?:мне )?(?:мою )?папку (.+)$")
 QUESTIONS = ("кто", "что", "где", "когда", "почему", "зачем", "как", "какой", "какая", "какое", "какие", "сколько",
@@ -213,6 +215,10 @@ def open_first(targets):
     return False
 
 
+def number_in(command):
+    return bool(items.parse(command))
+
+
 class Assistant:
     def __init__(self, config, programs, system=None):
         self.wake = norm(config.get("name", "азамат"))
@@ -235,6 +241,9 @@ class Assistant:
         self.brain = Brain(config.get("owner", ""))
         self.actions = Actions(system or System(), config.get("close", {}), config.get("channels", {}))
         self.actions.score = score
+        self.inside = inside.Inside(self)
+        self.last_item = ""
+        self.open_with = open_first
 
     def talk(self, action):
         """Разговор: говорим до конца, потом выбрасываем услышанное, чтобы не отвечать самому себе."""
@@ -244,6 +253,7 @@ class Assistant:
         return action(say)
 
     def handle(self, text, opener=open_first):
+        self.open_with = opener
         woke, command = split_wake(text, self.wake)
         if self.brain.chatting and not woke:
             self.talk(lambda say: self.brain.handle(command, say) or self.brain.reply(command, say))
@@ -292,6 +302,11 @@ class Assistant:
                 "Наверное, я неправильно расслышал. Я услышал: " + self.last_said if self.last_said else "Скажите, что сделать."))
             return True
         self.last_said, self.actions.problem = said, ""
+        if self.inside.handle(said):
+            return True
+        if self.last_item and AGAIN.match(said):
+            self.actions.system.say("Включаю." if opener([self.last_item]) else "Не получилось открыть.")
+            return True
         if command == "покажи папки":
             return self.list_folders()
         numbered = NUMBERED.search(said)
@@ -354,14 +369,21 @@ class Assistant:
             return True
         targets = resolve(target, self.programs, self.aliases)
         if not targets:
-            for known in (self.files, self.folders):
+            for known in (self.files, self.folders, places.common()):
                 name = best_program(target, known, 0.8)
                 if name:
                     targets = [known[name]]
                     break
+        if not targets and self.inside.messenger():  # Телеграм открыт, значит это название чата
+            self.inside.do_chat(target, self.inside.messenger())
+            self.follow_until = time.time() + 45
+            return True
         if targets and opener(targets):
             self.actions.system.say("Открываю.")
-            self.follow_until = time.time() + 10
+            self.follow_until = time.time() + 20
+            app = inside.app_named(target)
+            if app:
+                self.inside.app, self.inside.app_at = app, time.time()
         else:
             self.actions.problem = ("Я искал «%s» среди программ, игр и папок и не нашёл похожего названия. "
                                     "Скажите название так, как оно написано на экране." % target)
@@ -393,11 +415,13 @@ class Assistant:
         """Помнит, играет ли сейчас то, что мы включили."""
         if self.wants_track(command) or self.actions.music_like(command) or command in ("продолжи", "открой ютуб"):
             self.playing = True
-        elif command == "пауза" or command.startswith("закрой"):
+        elif command in ("пауза", "выключи музыку") or command.startswith("закрой"):
             self.playing = False
 
     def sure(self, command):
         """Точно ли это команда, которую помощник умеет выполнять."""
+        if self.inside.sure(command) or self.last_item and AGAIN.match(command):
+            return True
         if self.wants_track(command) or (self.listed and NUMBERED.search(command)):
             return True
         known, exact = understand.canon(command)
@@ -470,14 +494,35 @@ class Assistant:
             return True
         return any(score(target, norm(part)) >= 0.75 for w in self.actions.system.windows() for part in (w[1], w[2]))
 
-    @staticmethod
-    def without_number(said):
+    def launch(self, name):
+        """Открывает программу по названию для работы внутри неё."""
+        targets = resolve(name, self.programs, self.aliases)
+        return bool(targets and self.open_with(targets))
+
+    def rescue(self, text):
+        """Имя расслышано неверно («замок, исправь свои ошибки»): принимаем, если дальше точно команда."""
+        if split_wake(text, self.wake)[0] or time.time() < max(self.waiting_until, self.follow_until):
+            return text
+        words = norm(text).split()
+        for size in (1, 2, 3):
+            rest = " ".join(words[size:])
+            near = difflib.SequenceMatcher(None, "".join(words[:size]), self.wake).ratio()
+            if rest and near >= 0.5 and (understand.canon(rest)[0] == "исправь свои ошибки" or self.certain(rest)):
+                print("Имя расслышал неточно, но команда понятна.")
+                return self.wake + " " + rest
+        return text
+
+    def certain(self, command):
+        """Строже, чем sure: начинается с глагола и всё остальное известно."""
+        return bool(items.VERB.match(command) or command.split()[0] in ("закрой", "выключи", "отключи", "сделай")) and self.sure(command)
+
+    def without_number(self, said):
         """«Поставь пятую музыку на этой папке»: слово «музыка» здесь не название папки."""
         if not items.parse(said) and not re.search(r"\bэт\w+ папк", said):
             return said
         out, words = [], said.split()
         for i, word in enumerate(words):
-            named = i and words[i - 1].startswith("папк") and not (i > 1 and re.match(r"эт|наш|открыт", words[i - 2]))
+            named = i and words[i - 1].startswith("папк") and not (self.last_folder and words[i - 1] == "папке" and items.MUSIC.match(word)) and not (i > 1 and re.match(r"эт|наш|открыт", words[i - 2]))
             if named or not (items.ordinal(word) or items.MUSIC.match(word) or word.startswith("последн")
                              or items.THING.match(word) and not word.startswith("папк")):
                 out.append(word)
@@ -510,6 +555,8 @@ class Assistant:
         return path
 
     def show_folder(self, path, command, opener):
+        if number_in(command) and self.last_folder and not items.rows(places.real(path)):
+            path = self.last_folder  # названа пустая папка, а номер просят из открытой
         self.last_folder, self.shown_at, self.last_number = path, time.time(), 0
         self.follow_until = time.time() + 20
         number = self.wants_track(command)
@@ -586,6 +633,9 @@ class Assistant:
             return False
         say = self.actions.system.say
         folder, sort = (places.real(self.last_folder), "") if known else self.current()
+        mine = places.real(self.last_folder) if self.last_folder else ""
+        if folder and mine and folder != mine and not items.rows(folder):
+            folder, sort = mine, ""  # сверху пустая папка, а просили из той, что открывали
         words = command.split()
         music = any(items.MUSIC.match(w) for w in words) or any(items.PLAY.match(w) for w in words) or known
         if not folder and any(items.MUSIC.match(w) for w in words):
@@ -617,6 +667,8 @@ class Assistant:
             return self.show_folder(item, "", opener)
         self.last_number = chosen.index(item) + 1
         self.playing = items.is_media(item)
+        self.last_item = item
+        self.actions.local_song = os.path.basename(item) if self.playing else ""
         if opener([item]):
             say("Включаю." if self.playing else "Открываю.")
         else:
@@ -697,6 +749,8 @@ class Assistant:
         if not command or self.brain.chatting:
             return True
         if command in self.phrases or MEANT.match(command) or self.wants_track(command) and (items.parse(command) or "следующ" in command):
+            return True
+        if self.inside.plan(command) or self.last_item and AGAIN.match(command):
             return True
         command, known = understand.canon(command)
         if self.said_folder(command, command) or NUMBERED.search(command):
@@ -833,6 +887,7 @@ def listen(assistant):
                 waiter.reset()
                 if text:
                     print("Услышал:", text)
+                    text = assistant.rescue(text)
                     if not assistant.clear(text):
                         text = second_try(careful, chunks, assistant, text)
                 if assistant.hushed:
@@ -853,7 +908,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "9"
+VERSION = "10"
 
 
 def only_one():
