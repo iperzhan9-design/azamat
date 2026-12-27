@@ -15,6 +15,7 @@ import channel
 import extras
 from brain import Brain
 import health
+import hear
 import learn
 import inside
 import items
@@ -250,6 +251,7 @@ class Assistant:
         self.check_now = threading.Event()  # проверить обновления сразу
         self.newer = 0  # номер вышедшей новой версии
         self.woke_at = time.time()  # когда к нам обращались
+        self.ear = hear.Ear()
         self.open_with = open_first
 
     def talk(self, action):
@@ -923,6 +925,26 @@ class Assistant:
         return known or command.split()[0] in QUESTIONS + FREE
 
 
+def choose(assistant, old, pair):
+    """Выбирает из услышанного двумя ушами. Имя должно быть слышно и без подсказки, чтобы не откликаться на чужой разговор."""
+    if not pair:
+        return old
+    new, plain = pair
+    near = lambda text: any(difflib.SequenceMatcher(None, part, assistant.wake).ratio() >= 0.6 for ws in [norm(text).split()[:12]]
+                            for part in ws + [a + b for a, b in zip(ws, ws[1:])])
+    if split_wake(new, assistant.wake)[0] and not (near(plain) or near(old)):
+        new = plain
+
+    def good(text):
+        woke, command = split_wake(text, assistant.wake)
+        return bool(command) and (woke or time.time() < max(assistant.waiting_until, assistant.follow_until)) and assistant.clear(
+            text if woke else assistant.wake + " " + text)
+    for text in (new, old, plain):
+        if good(text):
+            return text
+    return new if split_wake(new, assistant.wake)[0] or not split_wake(old, assistant.wake)[0] else old
+
+
 def second_try(make, chunks, assistant, text):
     """Слушает ту же запись ещё раз, выбирая только из известных команд."""
     recognizer = make()
@@ -1000,6 +1022,9 @@ def listen(assistant):
                               [n for n in assistant.saved.items if all(c.isalpha() or c == " " for c in n)]),
             ensure_ascii=False))
 
+    def words():
+        return understand.hints(assistant.wake, list(assistant.saved.items) + list(assistant.aliases), assistant.desktop_first())
+
     def callback(data, frames, when, status):
         audio.put(None if voice.busy() else bytes(data))  # свою речь не слушаем
 
@@ -1042,6 +1067,8 @@ def listen(assistant):
             if ended or early:
                 text = json.loads(recognizer.FinalResult() if early else recognizer.Result()).get("text", "")
                 waiter.reset()
+                if assistant.ear.ready and chunks and (text or max(map(abs, array.array("h", b"".join(chunks)))) > 1500):
+                    text = choose(assistant, text, assistant.ear.hear(chunks, rate, words()))
                 if text:
                     print("Услышал:", text)
                     text = assistant.rescue(text)
@@ -1065,7 +1092,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "13"
+VERSION = "14"
 
 
 def only_one():
@@ -1110,12 +1137,14 @@ def main():
     channel.watch(assistant.actions.system.say, assistant.check_now.set)
     assistant.inside.background = True
     health.watch(assistant.actions.system.say)
+    threading.Thread(target=assistant.ear.prepare, daemon=True).start()
     threading.Thread(target=settled, daemon=True).start()
     threading.Thread(target=voice.idle_watch, daemon=True).start()
     try:
         listen(assistant)
     finally:
         assistant.unhush()
+        assistant.ear.stop()
         voice.stop()
         lock.close()
     if assistant.restart:
