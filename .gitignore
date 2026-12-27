@@ -1,0 +1,14 @@
+__pycache__/
+commands.json
+notes.txt
+ideas.txt
+tasks.json
+reminders.json
+ne_ponyal.txt
+voice_log.txt
+updated.flag
+backup/
+voice/
+model/
+venv/
+brain/
