@@ -19,6 +19,7 @@ import learn
 import inside
 import items
 import places
+import saved
 import tasks
 import understand
 import updater
@@ -243,6 +244,10 @@ class Assistant:
         self.actions.score = score
         self.inside = inside.Inside(self)
         self.last_item = ""
+        self.saved = saved.Saved(self, config)
+        self.question = None  # (что сделать, если «да»; что сделать, если «нет»; что услышали; до какого времени)
+        self.disk_search = 0  # номер поиска по диску, 0: не ищем
+        self.check_now = threading.Event()  # проверить обновления сразу
         self.newer = 0  # номер вышедшей новой версии
         self.woke_at = time.time()  # когда к нам обращались
         self.open_with = open_first
@@ -257,6 +262,9 @@ class Assistant:
     def handle(self, text, opener=open_first):
         self.open_with = opener
         woke, command = split_wake(text, self.wake)
+        if inside.STOP.match(command) and self.working():
+            self.stop_work()
+            return True
         if woke:
             self.woke_at = time.time()
         if self.brain.chatting and not woke:
@@ -280,6 +288,25 @@ class Assistant:
                 beep()
             return True
         self.waiting_until = 0
+        if self.inside.busy():
+            self.inside.stop()  # новая команда важнее прежнего поиска
+        question, self.question = self.question, None
+        if question and time.time() < question[3]:
+            answer = understand.canon(command)[0]
+            if answer == "да":
+                if question[2] and question[0] != question[2]:
+                    self.teach(question[2], question[0])  # в следующий раз не переспросит
+                return self.handle(self.wake + " " + question[0], opener)
+            if answer == "нет":
+                if question[1]:
+                    question[1]()
+                else:
+                    self.follow_until = time.time() + 20
+                    self.actions.system.say("Хорошо. Повторите, что сделать.")
+                return True
+        if re.match(r"^(?:прекрати|остановись|перестань|хватит)$", command) and not self.playing and not self.brain.chatting:
+            self.actions.system.say("Я сейчас ничего не делаю.")
+            return True
         parts = command.split(" и ")
         if len(parts) > 1 and all(understand.canon(p)[0].split()[0] in ("открой", "закрой") and understand.canon(p)[1] for p in parts):
             for part in parts:
@@ -297,7 +324,8 @@ class Assistant:
         again = self.phrases.get(command)
         if again and not self.sure(again):
             del self.phrases[command]  # раньше запомнил непонятное значение, забываем
-        command, _ = understand.canon(self.phrases.get(command, command))
+        said = self.phrases.get(command, command)
+        command, _ = understand.canon(said)
         self.note_playing(command)
         if command == "исправь свои ошибки":
             return self.fix()
@@ -306,7 +334,7 @@ class Assistant:
                 "Наверное, я неправильно расслышал. Я услышал: " + self.last_said if self.last_said else "Скажите, что сделать."))
             return True
         self.last_said, self.actions.problem = said, ""
-        if self.inside.handle(said):
+        if self.saved.handle(said, opener) or self.inside.handle(said) or self.named_song(said, opener):
             return True
         if self.last_item and AGAIN.match(said):
             self.actions.system.say("Включаю." if opener([self.last_item]) else "Не получилось открыть.")
@@ -385,6 +413,11 @@ class Assistant:
             self.inside.do_chat(target, self.inside.messenger())
             self.follow_until = time.time() + 45
             return True
+        site = bool(targets) and targets[0].startswith("https://")
+        if site and not self.actions.system.online():
+            self.actions.problem = "Для этого нужен интернет, а сейчас его нет."
+            self.actions.system.say("Сейчас нет интернета. Включите его и повторите.")
+            return True
         if targets and opener(targets):
             self.actions.system.say("Открываю.")
             self.follow_until = time.time() + 20
@@ -394,8 +427,74 @@ class Assistant:
         else:
             self.actions.problem = ("Я искал «%s» среди программ, игр и папок и не нашёл похожего названия. "
                                     "Скажите название так, как оно написано на экране." % target)
+            if self.ask_near(said, target):
+                return True
             self.actions.system.say("Не нашёл " + target)
             self.remember(said)
+        return True
+
+    def working(self):
+        return self.inside.busy() or bool(self.disk_search)
+
+    def stop_work(self):
+        self.disk_search = 0
+        done = self.inside.stop()
+        self.follow_until = time.time() + 20
+        self.actions.system.say("Остановил." if done else "Останавливаю.")
+
+    def ask(self, question, yes, no=None, said=""):
+        """Переспрашивает. Ответить «да» или «нет» можно без имени."""
+        self.question = (yes, no, said, time.time() + 25)
+        self.waiting_until = time.time() + 25
+        self.actions.system.say(question)
+
+    def near(self, target, known):
+        """Название, которое похоже на сказанное, но не настолько, чтобы открывать без вопроса."""
+        if len(target) < 4:
+            return None
+        ranked = sorted(((score(target, n), n) for n in known if len(n) > 2), key=lambda x: (-x[0], len(x[1])))
+        return ranked[0][1] if ranked and ranked[0][0] >= 0.62 else None
+
+    def ask_near(self, said, target):
+        for name in [self.near(target, list(self.saved.items) + list(self.aliases))]:
+            if name:
+                self.ask("Вы сказали открыть %s? Скажите да или нет." % name, "открой " + name, said=said)
+                return True
+        folder = self.near(target, places.near())
+        if folder:
+            self.ask("Вы сказали открыть папку %s? Скажите да или нет." % folder, "открой папку " + folder, said=said)
+            return True
+        name = self.near(target, self.programs)
+        if name:
+            self.ask("Вы сказали открыть %s? Скажите да или нет." % name, "открой " + name, said=said)
+        return bool(name)
+
+    def song_named(self, said):
+        """Песня из открытой папки по названию: «включи песню звёздное лето»."""
+        if not self.last_folder or time.time() - self.shown_at > 900 or re.search(r"ю ?т[ую]б|папк|интернет", said) or self.wants_track(said):
+            return None
+        words = said.split()
+        if not any(items.PLAY.match(w) for w in words) and not (any(items.VERB.match(w) for w in words) and any(items.MUSIC.match(w) for w in words)):
+            return None
+        name = " ".join(w for w in words if not (items.PLAY.match(w) or items.VERB.match(w) or items.MUSIC.match(w) or w in FILLERS or w in items.WITH))
+        if len(name) < 4:
+            return None
+        songs = {}
+        for path in places.media(places.real(self.last_folder)):
+            title = re.sub(r"^[\d\W_]+", "", os.path.splitext(os.path.basename(path))[0])
+            songs.setdefault(places.norm(title), path)
+        best = best_program(name, {n: 1 for n in songs if n}, 0.78)
+        return songs[best] if best else None
+
+    def named_song(self, said, opener):
+        path = self.song_named(said)
+        return bool(path) and self.play_file(path, opener)
+
+    def play_file(self, path, opener):
+        self.last_item, self.playing = path, items.is_media(path)
+        self.actions.local_song = os.path.basename(path) if self.playing else ""
+        self.follow_until = time.time() + 20
+        self.actions.system.say(("Включаю." if self.playing else "Открываю.") if opener([path]) else "Не получилось открыть.")
         return True
 
     def teach(self, phrase, meaning):
@@ -429,6 +528,10 @@ class Assistant:
         """Точно ли это команда, которую помощник умеет выполнять."""
         if re.match(r"(?:открой|зайди|зайди в|перейди в) \S{3,}", command) and self.inside.messenger():
             return True  # Телеграм перед глазами: это название чата
+        if self.question and time.time() < self.question[3] and understand.canon(command)[0] in ("да", "нет"):
+            return True
+        if self.saved.mine(command) or self.song_named(command):
+            return True
         if self.inside.sure(command) or self.last_item and AGAIN.match(command):
             return True
         if self.wants_track(command) or (self.listed and NUMBERED.search(command)):
@@ -481,7 +584,11 @@ class Assistant:
 
     def search_folder(self, name, opener):
         """Папки нет среди известных: ищем по всему диску в фоне."""
+        ticket = self.disk_search = time.time()
         path = places.search_disk(name, translit)
+        if self.disk_search != ticket:
+            return  # сказали «стоп» или ищем уже другое
+        self.disk_search = 0
         if path:
             self.folders[places.norm(os.path.basename(path))] = path
             self.show_folder(path, "", opener)
@@ -697,8 +804,14 @@ class Assistant:
             targets = [known[best]]
         if targets:
             return self.show_folder(targets[0], "", opener)
-        self.actions.system.say("Ищу по всему диску.")
-        threading.Thread(target=self.search_folder, args=(name, opener), daemon=True).start()
+        def search():
+            self.actions.system.say("Ищу по всему диску.")
+            threading.Thread(target=self.search_folder, args=(name, opener), daemon=True).start()
+        near = self.near(name, places.near())
+        if near:
+            self.ask("Вы сказали открыть папку %s? Скажите да или нет." % near, "открой папку " + near, search, "открой папку " + name)
+        else:
+            search()
         return True
 
     def index(self):
@@ -723,13 +836,14 @@ class Assistant:
                     self.newer = number
             except Exception as error:
                 print("Проверка обновлений:", error)
-            time.sleep(300)
+            self.check_now.wait(300)  # когда появится интернет, проверит сразу
+            self.check_now.clear()
 
     def self_update(self):
         """True, если обновился и пора перезапуститься. Во время работы и музыки не мешает."""
         now = time.time()
         if (not self.newer or self.playing or self.brain.chatting or now - self.woke_at < 45
-                or now < max(self.waiting_until, self.follow_until)):
+                or self.working() or now < max(self.waiting_until, self.follow_until)):
             return False
         updater.mark(self.newer)
         self.newer = 0
@@ -779,11 +893,15 @@ class Assistant:
     def clear(self, text):
         """Понятна ли фраза без второго прослушивания."""
         woke, command = split_wake(text, self.wake)
+        if inside.STOP.match(command) and self.working():
+            return True
         if not woke and time.time() > self.waiting_until:
             return True  # говорили не с нами
         if not command or self.brain.chatting:
             return True
         if command in self.phrases or MEANT.match(command) or self.wants_track(command) and (items.parse(command) or "следующ" in command):
+            return True
+        if self.saved.mine(command) or self.song_named(command):
             return True
         if self.inside.plan(command) or self.last_item and AGAIN.match(command):
             return True
@@ -878,7 +996,8 @@ def listen(assistant):
     def careful():
         names = [n for n in assistant.aliases if all(c.isalpha() or c == " " for c in n)]
         return KaldiRecognizer(model, rate, json.dumps(
-            understand.grammar(assistant.wake, names, [n for n in assistant.desktop_first() if all(c.isalpha() or c == " " for c in n)][:1500]),
+            understand.grammar(assistant.wake, names, [n for n in assistant.desktop_first() if all(c.isalpha() or c == " " for c in n)][:1500],
+                              [n for n in assistant.saved.items if all(c.isalpha() or c == " " for c in n)]),
             ensure_ascii=False))
 
     def callback(data, frames, when, status):
@@ -946,7 +1065,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "11"
+VERSION = "12"
 
 
 def only_one():
@@ -988,7 +1107,8 @@ def main():
     assistant.actions.system.say(updated + tasks.greeting(config.get("owner", "")))
     threading.Thread(target=assistant.watch_updates, daemon=True).start()
     extras.start(assistant.actions.system.say)
-    channel.watch(assistant.actions.system.say)
+    channel.watch(assistant.actions.system.say, assistant.check_now.set)
+    assistant.inside.background = True
     health.watch(assistant.actions.system.say)
     threading.Thread(target=settled, daemon=True).start()
     threading.Thread(target=voice.idle_watch, daemon=True).start()

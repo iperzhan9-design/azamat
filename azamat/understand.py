@@ -163,7 +163,8 @@ def canon(command):
         whole = fixed(" ".join(strip(words[1:])))
         if whole:
             return whole, True
-    if words[:2] == ["выйди", "из"]:
+    if len(words) > 2 and words[1] == "из" and (words[0] in ("выйди", "выйти", "выходи", "уйди") or re.match(r"телегр|тг$|ват|ю ?т[ую]б|хром|браузер", words[2])
+                                                and words[0] in ("зайди", "войди", "зайти", "выди", "найди")):  # «выйди» часто слышится как «зайди»
         return "закрой " + " ".join(words[2:]), True
     if words[0] in ("выключи", "отключи", "убери") and len(words) > 1 and words[1] not in (
             "звук", "компьютер", "первое", "второе", "третье", "четвертое", "пятое"):
@@ -198,7 +199,7 @@ def spell(n):
     return " ".join(out)
 
 
-def grammar(wake, names, folders=()):
+def grammar(wake, names, folders=(), saved=()):
     """Список фраз для второго, внимательного прослушивания: только команды, которые помощник знает."""
     phrases = [wake] + list(_exact)
     for name in names:
@@ -215,6 +216,11 @@ def grammar(wake, names, folders=()):
     phrases += ["нажми " + spell(n) for n in range(1, 193)] + [
         "покажи сетку", "нажми назад", "нажми вниз", "нажми вверх", "нажми пробел",
         "листай вниз", "листай вверх", "открой первый", "открой второй", "открой третий", "нажми на поиск", "поставь его"]
+    phrases += ["выйди из телеграма", "закрой телеграм", "прекрати поиск", "хватит", "прекрати", "остановись",
+                "запомни ссылку как мой канал", "запомни этот чат", "что ты запомнил"]
+    phrases += ["открой " + n + " строку" for n in _ones] + ["открой в телеграме " + n + " строку" for n in _ones]
+    for name in saved:
+        phrases += ["открой " + name, "зайди в " + name, "включи " + name, "открой в телеграме " + name]
     phrases += ["ты открыл папку", "что в этой папке"]
     phrases = [p.replace("вперед", "вперёд").replace("твое", "твоё").replace("орел", "орёл") for p in phrases]
     return phrases + ["[unk]"]

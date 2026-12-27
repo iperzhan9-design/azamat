@@ -144,6 +144,34 @@ def type_text(text):
         time.sleep(0.01)
 
 
+def clipboard():
+    """Скопированный текст или пустая строка."""
+    import ctypes
+    from ctypes import wintypes
+    user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    user.OpenClipboard.argtypes = [wintypes.HWND]
+    user.GetClipboardData.argtypes, user.GetClipboardData.restype = [wintypes.UINT], ctypes.c_void_p
+    kernel.GlobalLock.argtypes, kernel.GlobalLock.restype = [ctypes.c_void_p], ctypes.c_void_p
+    kernel.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    for _ in range(5):
+        if user.OpenClipboard(None):
+            break
+        time.sleep(0.1)  # буфер занят другой программой
+    else:
+        return ""
+    try:
+        handle = user.GetClipboardData(13)  # обычный текст
+        place = kernel.GlobalLock(handle) if handle else None
+        if not place:
+            return ""
+        try:
+            return ctypes.wstring_at(place)
+        finally:
+            kernel.GlobalUnlock(handle)
+    finally:
+        user.CloseClipboard()
+
+
 def click(x, y, pixels=False):
     """Щелчок мышкой. x и y: доли экрана от 0 до 1 или точки экрана."""
     user = _api()[2]

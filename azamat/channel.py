@@ -12,14 +12,16 @@ NS = {"a": "http://www.w3.org/2005/Atom", "m": "http://search.yahoo.com/mrss/"}
 
 
 def online():
-    try:
-        socket.create_connection(("www.youtube.com", 443), 3).close()
-        return True
-    except OSError:
-        return False
+    for host in ("www.youtube.com", "www.google.com"):
+        try:
+            socket.create_connection((host, 443), 3).close()
+            return True
+        except OSError:
+            continue
+    return False
 
 
-def watch(say):
+def watch(say, back=None):
     """Говорит, когда интернет появляется или пропадает."""
     def loop():
         before = online()
@@ -29,6 +31,8 @@ def watch(say):
             if now != before:
                 say("Интернет появился." if now else "Интернет пропал.")
                 before = now
+                if now and back:
+                    back()
     threading.Thread(target=loop, daemon=True).start()
 
 

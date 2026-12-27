@@ -1,6 +1,7 @@
 """Работа внутри открытой программы: искать, открыть чат, написать текст, нажать кнопку."""
 import difflib
 import re
+import threading
 import time
 import urllib.parse
 
@@ -30,6 +31,25 @@ KEYS = {"энтер": [ENTER], "интер": [ENTER], "ввод": [ENTER], "пр
         "удалить букву": [8], "стереть": [8], "копировать": [0x11, 0x43], "вставить": [0x11, 0x56],
         "сохранить": [0x11, 0x53], "отменить": [0x11, 0x5A]}
 COLUMNS, ROWS = 16, 12
+STOP = re.compile(r"^(?:(?:все|ну|давай) )*(?:стоп|хватит|прекрати|прекращай|остановись|останови|перестань|отмена|отмени|не ищи|не надо)"
+                  r"(?: (?:поиск|искать|это|все|пожалуйста|стоп))*$")
+ROW = re.compile(r"^(?:строк\w*|строч\w*|параграф\w*|ряд\w*|пункт\w*|чат\w*|групп\w*|канал\w*|диалог\w*|сверху|списк\w*|по|счету|"
+                 r"в|на|из|открой|открыть|открывай|зайди|перейди|нажми|там|мне|его|ее|и|номер|пожалуйста)$")
+
+
+class Stopped(Exception):
+    """Человек сказал «стоп»."""
+
+
+def row(text):
+    """Номер строки в списке чатов: «открой четвертую строку», «строка четвертая, открой»."""
+    words = text.split()
+    numbers = [items.ordinal(w) for w in words if items.ordinal(w)]
+    if len(numbers) != 1 or not 0 < numbers[0] <= 30:
+        return 0
+    rest = [w for w in words if not items.ordinal(w)]
+    acts = any(re.match(r"откр|зайд|перейд|нажми", w) for w in rest)
+    return numbers[0] if acts and all(ROW.match(w) for w in rest) else 0
 
 
 def clean(text):
@@ -66,6 +86,42 @@ class Inside:
         self.grid_at = 0
         self.written_at = 0  # когда написали текст, который ждёт отправки
         self.app_at, self.app = 0, ""  # какой мессенджер открывали последним
+        self.background = False  # долгий поиск идёт отдельно, чтобы услышать «стоп»
+        self.worker, self.cancel = None, threading.Event()
+
+    def busy(self):
+        return bool(self.worker and self.worker.is_alive())
+
+    def stop(self):
+        """Прекращает поиск. False, если он не закончился сразу."""
+        self.cancel.set()
+        if self.busy():
+            self.worker.join(5)
+        return not self.busy()
+
+    def pause(self, seconds):
+        if threading.current_thread() is not self.worker:
+            time.sleep(seconds)
+        elif self.cancel.wait(seconds):
+            raise Stopped
+
+    def run(self, action, value, app):
+        def work():
+            try:
+                getattr(self, "do_" + action)(value, app)
+            except Stopped:
+                pass
+            except Exception as error:  # окно могли закрыть во время работы
+                print("Не получилось:", error)
+                self.system.say("Не получилось это сделать в программе.")
+            self.a.follow_until = time.time() + 45
+        self.a.follow_until = time.time() + 45  # дальше можно говорить без имени
+        if self.background and action in ("chat", "message"):
+            self.cancel.clear()
+            self.worker = threading.Thread(target=work, daemon=True)
+            self.worker.start()
+        else:
+            work()
 
     @property
     def system(self):
@@ -103,6 +159,11 @@ class Inside:
         if self.a.last_folder and self.a.shown_at > self.found_at and any(items.MUSIC.match(w) for w in said.split()) and items.parse(said):
             return None  # «там найди десятую музыку»: это про открытую папку
         named = app_named(text)
+        if re.match(r"^\S+ из ", text):
+            return None  # «выйди из телеграма»
+        number = row(" ".join(NAMED.sub(" ", text).split()))
+        if number and (named or self.messenger()) and not (self.a.last_folder and self.a.shown_at > max(self.found_at, self.app_at) and not named):
+            return "result", number, named or self.messenger()
         entered = ENTERING.match(text)
         if entered:  # «зайди в телеграм в группу новости» -> «открой группу новости»
             text = text[entered.end():]
@@ -150,7 +211,7 @@ class Inside:
         write = WRITE.match(rest)
         if write:
             return "write", write.group(1), named
-        if time.time() - self.found_at < 60 and self.found_at > self.a.shown_at:
+        if time.time() - self.found_at < 120 and self.found_at > self.a.shown_at:
             asked = items.parse(rest)
             if asked and not asked[2] and not any(items.MUSIC.match(w) for w in rest.split()):
                 return "result", asked[0], self.messenger()
@@ -174,13 +235,7 @@ class Inside:
         if not plan:
             return False
         action, value, app = plan
-        self.a.follow_until = time.time() + 45  # дальше можно говорить без имени
-        try:
-            getattr(self, "do_" + action)(value, app)
-        except Exception as error:  # окно могли закрыть во время работы
-            print("Не получилось:", error)
-            self.system.say("Не получилось это сделать в программе.")
-        self.a.follow_until = time.time() + 45
+        self.run(action, value, app)
         return True
 
     def get(self, app):
@@ -193,9 +248,9 @@ class Inside:
                 return None
             until = time.time() + 20
             while not window and time.time() < until:
-                time.sleep(0.5)
+                self.pause(0.5)
                 window = self.window(app)
-            time.sleep(1.5)
+            self.pause(1.5)
         if not window:
             self.system.say("Сначала откройте нужное окно.")
             return None
@@ -213,11 +268,11 @@ class Inside:
         if app:  # Esc закрывает открытый чат, иначе поиск пойдёт внутри него
             for _ in range(2):
                 self.system.press([ESC])
-                time.sleep(0.25)
+                self.pause(0.25)
             if not self.system.front(window[0]):
                 return None
         self.system.press([0x11, 0x46])
-        time.sleep(0.4)
+        self.pause(0.4)
         self.system.press([0x11, 0x41])
         if value:
             self.system.type_text(value)
@@ -254,23 +309,69 @@ class Inside:
         title = re.sub(r"\s+[–—-]\s+(?:telegram|whatsapp).*$", "", title, flags=re.I)
         return "" if title.lower() in ("telegram", "whatsapp", "telegram desktop") else title
 
+    def open_link(self, item):
+        """Открывает чат по запомненной ссылке, без поиска. None: ссылка не сработала."""
+        if not self.get("telegram"):
+            raise Stopped
+        for _ in range(2):  # закрываем открытый чат, чтобы увидеть название нового
+            self.system.press([ESC])
+            self.pause(0.25)
+        if not self.a.open_with([item["to"]]):
+            return None
+        for _ in range(12):
+            self.pause(0.5)
+            title = self.chat_title("telegram")
+            if title:
+                return title
+        return ""
+
     def enter(self, value, app):
-        """Ищет чат разными написаниями и проверяет заголовок окна. Возвращает (название, совпало ли целиком)."""
+        """Открывает чат и проверяет заголовок окна. Возвращает (название, совпало ли целиком)."""
         value = re.sub(r"^(?:чат|канал|группу|группа|диалог|переписку|бота) ", "", value)
+        if not self.system.online():
+            self.system.say("Сейчас нет интернета. Включите его и повторите.")
+            return None, False
+        key = self.a.saved.find(value) if app == "telegram" else None
+        item = self.a.saved.items[key] if key else None
+        exact_title = item["to"] if item and item["kind"] == "chat" else ""
+        self.system.say("Открываю " + key if key else "Ищу чат.")
+        if item and item["to"].startswith("tg:"):
+            title = self.open_link(item)
+            if title:
+                known = item.get("title") == title
+                if not known:
+                    item["title"] = title
+                    self.a.saved.write()
+                self.a.saved.saw(title)
+                return title, known
+            if title == "":
+                self.a.actions.problem = "Ссылку открыл, но название чата в заголовке окна не увидел."
+                self.system.say("Ссылку открыл, но названия чата не вижу. Посмотрите, открылся ли он.")
+                return None, False
+            name = re.search(r"domain=(\w+)", item["to"])
+            if name:
+                exact_title = "@" + name.group(1)
         if not self.get(app):
             return None, False
-        tries = names.variants(value, translit)
-        self.system.say("Ищу чат.")
+        tries = names.variants(value, translit)[:5]
+        if exact_title:
+            tries = [exact_title]
+        else:  # такой чат уже открывали: сначала ищем по точному названию
+            tries = [t for t in self.a.saved.chats if names.compare(value, t, translit)][:2] + tries
         for query in tries:
             print("Ищу чат:", query)
             if not self.search(query, app):
                 return None, False
-            time.sleep(1.8)  # Телеграм ищет и в интернете
+            self.pause(1.6)  # Телеграм ищет и в интернете
             self.system.press([ENTER])
-            time.sleep(0.8)
+            self.pause(0.8)
             title = self.chat_title(app)
-            same = names.compare(value, title, translit)
-            if same:
+            if exact_title:
+                same = 2 if title == exact_title else 1 if title and exact_title[0] == "@" else names.compare(value, title, translit)
+            else:
+                same = names.compare(value, title, translit)
+            if title and same:
+                self.a.saved.saw(title)
                 return title, same == 2
         self.search(tries[0], app)
         self.found_at = time.time()
@@ -287,8 +388,10 @@ class Inside:
         name, exact = self.enter(chat, app)
         if not name:
             return  # не тот чат: ничего не пишем
+        self.pause(0.1)  # последняя возможность сказать «стоп»
         self.system.type_text(text[:1].upper() + text[1:])
         self.written_at = time.time()
+        self.pause(0.1)
         if now and exact:
             self.written_at = 0
             self.system.press([ENTER])
@@ -298,16 +401,26 @@ class Inside:
 
     def do_result(self, number, app):
         if self.get(app):
-            for _ in range(max(number, 1) - 1):
-                self.system.press([DOWN])
-                time.sleep(0.1)
-            self.system.press([ENTER])
-            time.sleep(0.8)
+            if app == "telegram" and time.time() - self.found_at > 120:  # поиска не было: считаем строки в списке чатов
+                for _ in range(2):
+                    self.system.press([ESC])
+                    self.pause(0.25)
+                self.system.press([0x11, 0x12, 0x24])  # Ctrl+Alt+Home: первый чат
+                for _ in range(max(number, 1) - 1):
+                    self.pause(0.15)
+                    self.system.press([0x12, DOWN])  # Alt+вниз: следующий чат
+            else:
+                for _ in range(max(number, 1) - 1):
+                    self.system.press([DOWN])
+                    self.pause(0.1)
+                self.system.press([ENTER])
+            self.pause(0.8)
             title = self.chat_title(app) if app else ""
             if app and not title:
                 self.system.say("Не открылось. Скажите: покажи сетку, и назовите число, куда нажать.")
                 return
             self.found_at = 0
+            self.a.saved.saw(title)
             self.system.say("Открыл чат " + title if title else "Открываю.")
 
     def do_write(self, value, app):
@@ -365,7 +478,7 @@ class Inside:
             if self.get(app):
                 for _ in range(times):
                     self.system.press(key)
-                    time.sleep(0.05)
+                    self.pause(0.05)
             return
         if not value or number:
             return self.do_grid("", "")
