@@ -3,10 +3,12 @@
 import datetime
 import json
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE = os.path.join(HERE, "tasks.json")
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+PLAN = re.compile(r"^(?:(?:скажи|расскажи|какой|дай|мой|покажи) )*план на (?:сегодня|день|сегодняшний день)$")
 ORDINALS = "первое второе третье четвертое пятое шестое седьмое восьмое девятое десятое".split()
 
 
@@ -43,6 +45,10 @@ def greeting(owner):
     now = today()
     hello = "Здравствуйте, %s." % owner if owner else "Здравствуйте."
     return "%s Сегодня %d %s. %s" % (hello, now.day, MONTHS[now.month - 1], listing())
+
+
+def plan(owner):
+    return greeting(owner).replace("Здравствуйте", "План на день", 1) if not owner else greeting(owner)
 
 
 def handle(command, say):

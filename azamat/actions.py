@@ -33,6 +33,11 @@ HELP_SCREEN = """
   найди в интернете рецепт плова / найди на ютубе психология
   как компьютер / сколько места на диске / сделай скриншот
   когда я скажу танки открой калькулятор   (выучит новую команду)
+  научись <название>, потом команды по одной, в конце: готово      (выучит целую задачу)
+  когда я скажу работа открой хром потом открой телеграм / чему ты научился / забудь задачу работа
+  начни диктовку ... конец диктовки / открой диктовку
+  какая погода / новости / переведи на английский добрый день / план на день / разбуди меня в семь
+  прочитай новые сообщения / позвони Айгерим / открой тему <название> (в группе с темами)
   открой папку <любое название> / покажи папки / открой папку номер три
   зайди в телеграм в группу новости и напиши привет / отправь
   найди в телеграме Айгерим / открой первый
@@ -182,6 +187,7 @@ def tab_title(title):
 class Actions:
     def __init__(self, system, close_map, channels=None):
         self.channels = channels or {}
+        self.more_channels = lambda: {}
         self.system = system
         self.close_map = close_map
         self.pending = None  # (что подтвердить, до какого времени)
@@ -364,7 +370,7 @@ class Actions:
             return True
         if self.music(command):
             return True
-        if channel.handle(command, self.channels, say, self.system.open):
+        if channel.handle(command, {**{k: v for k, v in self.channels.items() if v.strip()}, **self.more_channels()} or self.channels, say, self.system.open):
             return True
         if extras.youtube(command, say, self.system.open) or extras.handle(command, say):
             return True

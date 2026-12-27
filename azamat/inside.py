@@ -31,6 +31,16 @@ KEYS = {"энтер": [ENTER], "интер": [ENTER], "ввод": [ENTER], "пр
         "удалить букву": [8], "стереть": [8], "копировать": [0x11, 0x43], "вставить": [0x11, 0x56],
         "сохранить": [0x11, 0x53], "отменить": [0x11, 0x5A]}
 COLUMNS, ROWS = 16, 12
+CALL = re.compile(r"^(?:позвони|позвонить|набери номер|звони)(?: мне)? (?:контакту |человеку )?(.+)$")
+TOPIC = re.compile(r"^(?:открой|зайди|перейди|покажи)(?: мне)?(?: в| на)? (?:тему|тема|топик|раздел) (.+)$")
+UNREAD = re.compile(r"^(?:(?:прочитай|читай|прочти|зачитай|покажи|скажи|проверь|есть|какие|что|ли|мне|у|меня|там|вслух) )*"
+                    r"(?:нов\w+|непрочитанн\w+|последние) сообщени\w+$|^(?:кто|что) мне (?:написал|написали|пишет|пишут)$")
+CALL_BUTTON = ("call", "звонок", "позвонить", "қоңырау")
+KIND = re.compile(r"^(?:channel|group|bot|service notifications|канал|группа|бот|сервисные уведомления|топ|арна|топ чат), ?", re.I)
+TOPIC_ROW = re.compile(r"^(?:topic|тема|топик) (.+)$", re.I)
+COUNT = re.compile(r"^(\d+) (?:new messages?|нов\w+ сообщени\w+|непрочитанн\w+(?: сообщени\w+)?)$", re.I)
+SERVICE = re.compile(r"^(?:received|sent|sending|failed|online|pinned|muted|premium|verified|mentioned|получено|отправлено|в сети|онлайн|закрепл\w+|"
+                     r"без звука|верифицирован\w*|подтвержд\w+|упоминани\w+|вас упомянули|.{0,12}\d{1,2}:\d{2}.{0,4}|\d{1,2}\.\d{1,2}\.\d{2,4})$", re.I)
 HIDDEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 NOT_CHAT = ("explorer.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "browser.exe", "brave.exe")
 STOP = re.compile(r"^(?:(?:все|ну|давай) )*(?:стоп|хватит|прекрати|прекращай|остановись|останови|перестань|отмена|отмени|не ищи|не надо)"
@@ -83,7 +93,7 @@ def as_number(text):
 
 class Inside:
     def __init__(self, assistant):
-        self.a = assistant
+        self.a, self.failed = assistant, False
         self.found_at = 0  # когда искали в мессенджере
         self.grid_at = 0
         self.written_at = 0  # когда написали текст, который ждёт отправки
@@ -118,8 +128,9 @@ class Inside:
                 print("Не получилось:", error)
                 self.system.say("Не получилось это сделать в программе.")
             self.a.follow_until = time.time() + 45
+        self.failed = False
         self.a.follow_until = time.time() + 45  # дальше можно говорить без имени
-        if self.background and action in ("chat", "message"):
+        if self.background and action in ("chat", "message", "call", "unread", "topic"):
             self.cancel.clear()
             self.worker = threading.Thread(target=work, daemon=True)
             self.worker.start()
@@ -164,6 +175,15 @@ class Inside:
         if self.a.last_folder and self.a.shown_at > self.found_at and any(items.MUSIC.match(w) for w in said.split()) and items.parse(said):
             return None  # «там найди десятую музыку»: это про открытую папку
         named = app_named(text)
+        plain = " ".join(NAMED.sub(" ", text).split())
+        if UNREAD.match(plain):
+            return "unread", "", "telegram"
+        call = CALL.match(plain)
+        if call and named != "whatsapp":
+            return "call", clean(call.group(1)), "telegram"
+        topic = TOPIC.match(plain)
+        if topic and (named or self.messenger()):
+            return "topic", topic.group(1), "telegram"
         if re.match(r"^\S+ из ", text):
             return None  # «выйди из телеграма»
         number = row(" ".join(NAMED.sub(" ", text).split()))
@@ -229,6 +249,8 @@ class Inside:
         plan = self.plan(said)
         if not plan:
             return False
+        if plan[0] == "call":
+            return False  # звонить только по имени помощника
         sends = plan[0] == "send" or plan[0] == "message" or plan[:2] in (("press", "энтер"), ("press", "ввод"))
         return time.time() - self.written_at < 60 and plan[0] == "send" if sends else True
 
@@ -302,8 +324,69 @@ class Inside:
 
     def do_chat(self, value, app):
         name, _ = self.enter(value, app)
+        self.failed = not name
         if name:
             self.system.say("Открыл чат " + name)
+
+    def do_call(self, value, app):
+        """Открывает чат человека и переспрашивает: сам без «да» не звонит."""
+        name, _ = self.enter(value, app)
+        self.failed = not name
+        if name:
+            self.a.ask("Позвонить: %s? Скажите да или нет." % name, self.dial)
+
+    def dial(self):
+        if not self.get("telegram"):
+            return
+        self.pause(0.3)
+        spot = next((b for b in self.system.buttons() if b[2].strip().lower() in CALL_BUTTON), None)
+        if spot:
+            self.system.click(spot[0], spot[1], pixels=True)
+            self.system.say("Звоню.")
+        elif self.system.grid(COLUMNS, ROWS):
+            self.grid_at = time.time()
+            self.system.say("Кнопку звонка не вижу. Это может быть группа. Назовите число, на котором трубка.")
+        else:
+            self.system.say("Кнопку звонка не вижу.")
+
+    def topics(self):
+        return [(x, y, TOPIC_ROW.match(n).group(1)) for x, y, n in self.system.buttons() if TOPIC_ROW.match(n)]
+
+    def do_topic(self, value, app):
+        """Тема внутри группы, которая сейчас открыта."""
+        if not self.get(app):
+            self.failed = True
+            return
+        found = self.topics()
+        spot = best_button(value, found) or next((t for t in found if names.compare(value, t[2], translit)), None)
+        self.failed = not spot
+        if spot:
+            self.system.click(spot[0], spot[1], pixels=True)
+            self.pause(0.6)
+            self.system.say("Открыл тему " + spot[2])
+        elif found:
+            print("Темы:", ", ".join(t[2] for t in found))
+            self.system.say("Такой темы не вижу. Есть: %s." % ", ".join(t[2] for t in found[:6]))
+        else:
+            self.system.say("Тем не вижу. Сначала откройте группу. Если темы на экране, скажите: покажи сетку.")
+
+    def do_unread(self, _value, app):
+        """Читает вслух, кто и что написал. Чаты при этом не открывает, сообщения остаются непрочитанными."""
+        if not self.get(app):
+            return
+        self.close_chat(app)
+        self.pause(0.5)
+        rows = [r for r in (unread_row(n) for _, _, n in self.system.buttons()) if r]
+        if rows:
+            for name, count, text in rows:
+                print("  %s (%d): %s" % (name, count, text))
+            say = ["%s, новых %d%s" % (name, count, ": " + text[:200] if text else "") for name, count, text in rows[:5]]
+            self.system.say(". ".join(say) + (". И ещё чатов: %d" % (len(rows) - 5) if len(rows) > 5 else ""))
+            return
+        window = self.window(app)
+        total = re.search(r"\((\d+)\)", HIDDEN.sub("", window[1])) if window else None
+        self.system.say("Непрочитанных: %s. Прочитать их вслух не смог, обновите Телеграм до новой версии." % total.group(1) if total
+                        else "Новых сообщений не вижу.")
 
     def chat_title(self, app):
         """Название открытого сейчас чата из заголовка окна. Пусто, если чат не открыт."""
@@ -388,6 +471,13 @@ class Inside:
             if app == "whatsapp":  # в его заголовке названия чата нет, проверить нельзя
                 self.system.say("Открыл в Ватсапе первое, что нашёл. Проверьте, тот ли это чат. Потом скажите: напиши, и текст.")
                 return None, False
+            if not title and app == "telegram" and query == tries[0]:
+                shown = self.topics()
+                if shown:  # открылась группа, разделённая на темы: заголовка у неё нет, пока не выбрана тема
+                    print("Темы:", ", ".join(t[2] for t in shown))
+                    self.found_at = 0
+                    self.system.say("Это группа с темами. Скажите: открой тему, и название. Есть: %s." % ", ".join(t[2] for t in shown[:6]))
+                    return None, False
             if not title:  # среди своих чатов нет: пробуем первую строку общего поиска Телеграма
                 self.system.press([DOWN])
                 self.pause(0.1)
@@ -415,6 +505,7 @@ class Inside:
         if now:
             text = text[:now.start()]
         name, exact = self.enter(chat, app)
+        self.failed = not name
         if not name:
             return  # не тот чат: ничего не пишем
         self.pause(0.1)  # последняя возможность сказать «стоп»
@@ -527,6 +618,18 @@ class Inside:
             self.system.say("Такую кнопку не нашёл. Назовите число с экрана, куда нажать.")
         else:
             self.system.say("Такую кнопку не нашёл.")
+
+
+def unread_row(label):
+    """Строка списка чатов, как её отдаёт Телеграм: «Группа, Работа, 3 новых сообщения, Привет, Получено 12:30»."""
+    parts = [p.strip() for p in HIDDEN.sub("", KIND.sub("", label)).split(", ")]
+    for i, part in enumerate(parts):
+        count = COUNT.match(part)
+        if count and i:
+            name = [p for p in parts[:i] if not SERVICE.match(p)]
+            text = [p for p in parts[i + 1:] if p and not SERVICE.match(p)]
+            return ", ".join(name) or parts[0], int(count.group(1)), ", ".join(text)
+    return None
 
 
 def best_button(value, buttons):

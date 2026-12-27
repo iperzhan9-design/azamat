@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import re
 import shutil
 import threading
 import time
@@ -15,6 +16,10 @@ NUMBERS = dict(zip("ноль один два три четыре пять шес
 NUMBERS.update({"одну": 1, "одна": 1, "две": 2, "двадцать": 20, "тридцать": 30, "сорок": 40,
                 "пятьдесят": 50, "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90, "сто": 100})
 _lock = threading.Lock()
+
+
+ALARM = re.compile(r"^(?:разбуди(?: меня)?|(?:поставь|заведи|включи|сделай) будильник|будильник)(?: (?:на|в|завтра|утром))* (.+)$")
+WAKE = "Подъём"
 
 
 def number(words, i):
@@ -65,6 +70,10 @@ def parse_reminder(words, now):
             j += 1
         if minute > 59:
             return None
+        if j < len(words) and words[j] in ("утра", "ночи", "дня", "вечера"):
+            hour += 12 if words[j] in ("дня", "вечера") and hour < 12 else 0
+            hour = 0 if words[j] == "ночи" and hour == 12 else hour
+            j += 1
         t = time.localtime(now)
         when = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, minute, 0, 0, 0, -1))
         if when <= now:
@@ -91,13 +100,32 @@ def add(when, text):
         save(load() + [[when, text]])
 
 
-def fire_due(say, now=None):
+def today(now=None):
+    """Напоминания на ближайшие сутки одной строкой."""
+    now = now or time.time()
+    soon = sorted(x for x in load() if now < x[0] < now + 86400)
+    return " Напоминания: " + ", ".join("%s %s" % (time.strftime("%H:%M", time.localtime(w)), t or "без названия") for w, t in soon) + "." if soon else ""
+
+
+def fire_due(say, now=None, pause=20):
     now = now or time.time()
     with _lock:
         items = load()
         due = [x for x in items if x[0] <= now]
         if due:
             save([x for x in items if x[0] > now])
+    if due:
+        if any(text == WAKE for _, text in due):
+            for _ in range(3):  # будильник: звук и слова три раза
+                try:
+                    import winsound
+                    for tone in (880, 1100, 1320) * 3:
+                        winsound.Beep(tone, 200)
+                except (ImportError, RuntimeError):
+                    pass
+                say("Подъём! Сейчас " + time.strftime("%H:%M"))
+                time.sleep(pause)
+            due = [x for x in due if x[1] != WAKE]
     if due:
         say("Напоминаю: " + ". ".join(text or "время пришло" for _, text in due))
 
@@ -184,6 +212,16 @@ def youtube(command, say, open_url):
 def handle(command, say):
     """True, если команда выполнена здесь."""
     words = command.split()
+    alarm = ALARM.match(command)
+    if alarm:
+        rest = alarm.group(1).split()
+        parsed = parse_reminder(rest if rest[0] == "через" else ["в"] + rest, time.time())
+        if parsed:
+            add(parsed[0], WAKE)
+            say("Разбужу в %s. Компьютер не выключайте." % time.strftime("%H:%M", time.localtime(parsed[0])))
+        else:
+            say("Скажите, например: разбуди меня в семь тридцать.")
+        return True
     if words[0] in ("напомни", "напомнить"):
         parsed = parse_reminder(words[1:], time.time())
         if parsed:

@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -12,6 +13,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import channel
+import dictate
 import extras
 from brain import Brain
 import health
@@ -21,10 +23,12 @@ import inside
 import items
 import places
 import saved
+import skills
 import tasks
 import understand
 import updater
 import voice
+import world
 from actions import Actions, System
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +36,7 @@ VERBS = ("открой", "открыть", "зайди", "зайти", "запу
 FILLERS = ("в", "во", "на", "мне", "игру", "игра", "программу", "приложение", "пожалуйста", "так", "а", "ну")
 NUMBERED = re.compile(r"\bпапку (?:под )?номер (.+)$|\bномер (.+)$")
 BROWSER_WORDS = set("гугл гугле гугла хром хроме браузер браузере интернет интернете сайт новую вкладку через".split())
+BRAIN = re.compile(r"^(?:установи|скачай|поставь|включи) (?:себе )?(?:разговор|чат|мозг|модель)(?: (?:без интернета|для разговора|себе))?$")
 AGAIN = re.compile(r"^(?:поставь|включи|открой|запусти)(?: на)? (?:его|ее|него|нее|это|эту)$")
 MEANT = re.compile(r"^(?:это значит|это означает|я имел в виду|имел в виду) (?:что )?(?:ты должен |надо |нужно )?(.+)$")
 FOLDER = re.compile(r"^открой (?:мне )?(?:мою )?папку (.+)$")
@@ -240,6 +245,7 @@ class Assistant:
         self.hushed = False  # звук временно заглушён, чтобы расслышать команду
         self.phrases = config.get("phrases", {})
         self.folders, self.files = {}, {}
+        self.config_owner, self.installing = config.get("owner", ""), None
         self.brain = Brain(config.get("owner", ""))
         self.actions = Actions(system or System(), config.get("close", {}), config.get("channels", {}))
         self.actions.score = score
@@ -253,6 +259,19 @@ class Assistant:
         self.woke_at = time.time()  # когда к нам обращались
         self.ear = hear.Ear()
         self.open_with = open_first
+        self.skills = skills.Skills(self, config)
+        self.dictation = dictate.Dictation(self)
+        self.world = world.World(self, config)
+        self.actions.more_channels = self.saved_channels
+
+    def saved_channels(self):
+        """Ютуб-каналы, которые запомнили голосом: «запомни ссылку как второй канал»."""
+        return {name: item["to"] for name, item in self.saved.items.items() if item["kind"] == "link" and re.search(r"youtube\.com/(?:@|channel/|c/|user/)", item["to"])}
+
+    def does_more(self, command):
+        """Команды из новых разделов: погода, новости, перевод, диктовка, будильник, план."""
+        return bool(self.world.mine(command) or dictate.START.match(command) or re.match(r"^(?:открой|покажи) (?:мою |последнюю )?диктовку$", command)
+                    or extras.ALARM.match(command) or tasks.PLAN.match(command) or BRAIN.match(command))
 
     def talk(self, action):
         """Разговор: говорим до конца, потом выбрасываем услышанное, чтобы не отвечать самому себе."""
@@ -263,6 +282,9 @@ class Assistant:
 
     def handle(self, text, opener=open_first):
         self.open_with = opener
+        if self.dictation.on:
+            self.dictation.add(text)
+            return True
         woke, command = split_wake(text, self.wake)
         if inside.STOP.match(command) and self.working():
             self.stop_work()
@@ -272,6 +294,10 @@ class Assistant:
         if self.brain.chatting and not woke:
             self.talk(lambda say: self.brain.handle(command, say) or self.brain.reply(command, say))
             return True
+        if command and self.skills.recording() and not self.skills.inside():
+            if not (self.question and understand.canon(command)[0] in ("да", "нет")) and self.skills.record(command, woke, opener):
+                return True
+            woke = True  # во время обучения имя повторять не нужно
         if not woke and time.time() < self.follow_until:
             # имя расслышали неверно («а дома, открой пятую»): берём с самой команды
             words = command.split()
@@ -290,11 +316,16 @@ class Assistant:
                 beep()
             return True
         self.waiting_until = 0
+        if self.skills.running() and not self.skills.inside() and understand.canon(command)[0] not in ("да", "нет"):
+            self.skills.stop()
         if self.inside.busy():
             self.inside.stop()  # новая команда важнее прежнего поиска
         question, self.question = self.question, None
         if question and time.time() < question[3]:
             answer = understand.canon(command)[0]
+            if answer == "да" and callable(question[0]):
+                question[0]()
+                return True
             if answer == "да":
                 if question[2] and question[0] != question[2]:
                     self.teach(question[2], question[0])  # в следующий раз не переспросит
@@ -308,6 +339,8 @@ class Assistant:
                 return True
         if re.match(r"^(?:прекрати|остановись|перестань|хватит)$", command) and not self.playing and not self.brain.chatting:
             self.actions.system.say("Я сейчас ничего не делаю.")
+            return True
+        if self.skills.handle(command, opener):
             return True
         parts = command.split(" и ")
         if len(parts) > 1 and all(understand.canon(p)[0].split()[0] in ("открой", "закрой") and understand.canon(p)[1] for p in parts):
@@ -336,6 +369,10 @@ class Assistant:
                 "Наверное, я неправильно расслышал. Я услышал: " + self.last_said if self.last_said else "Скажите, что сделать."))
             return True
         self.last_said, self.actions.problem = said, ""
+        if BRAIN.match(said):
+            return self.install_brain()
+        if self.dictation.handle(said, opener) or self.world.handle(said) or self.day_plan(said):
+            return True
         if self.saved.handle(said, opener) or self.inside.handle(said) or self.named_song(said, opener):
             return True
         if self.last_item and AGAIN.match(said):
@@ -435,12 +472,52 @@ class Assistant:
             self.remember(said)
         return True
 
+    def day_plan(self, said):
+        """«План на день»: дата, дела, напоминания и погода одним сообщением."""
+        if not tasks.PLAN.match(said):
+            return False
+        say, text = self.actions.system.say, tasks.plan(self.config_owner) + extras.today()
+        if self.world.city and self.actions.system.online():
+            def full():
+                try:
+                    return text + " Погода. " + world.weather(self.world.city)
+                except (OSError, ValueError, KeyError, IndexError, TypeError):
+                    return text
+            self.world.later(full)
+        else:
+            say(text)
+        return True
+
+    def install_brain(self):
+        """Скачивает модель для разговора без интернета."""
+        say = self.actions.system.say
+        if self.brain.installed():
+            say("Уже установлено. Скажите: давай поговорим.")
+        elif not self.actions.system.online():
+            say("Один раз нужен интернет. Включите его и повторите.")
+        elif shutil.disk_usage(HERE).free < 3 * 2 ** 30:
+            say("Нужно три гигабайта свободного места на диске.")
+        elif self.installing and self.installing.is_alive():
+            say("Уже скачиваю, это долго.")
+        else:
+            def work():
+                try:
+                    done = subprocess.call([sys.executable, "-X", "utf8", "install_brain.py"], cwd=HERE) == 0
+                except OSError:
+                    done = False
+                say("Разговор без интернета готов. Скажите: давай поговорим." if done else "Скачать не получилось. Повторите позже.")
+            self.installing = threading.Thread(target=work, daemon=True)
+            self.installing.start()
+            say("Скачиваю, около одного гигабайта. На четырёх гигабайтах памяти разговор будет медленным. Скажу, когда готово.")
+        return True
+
     def working(self):
-        return self.inside.busy() or bool(self.disk_search)
+        return self.skills.running() or self.inside.busy() or bool(self.disk_search)
 
     def stop_work(self):
         self.disk_search = 0
-        done = self.inside.stop()
+        done = self.skills.stop()
+        done = self.inside.stop() or done
         self.follow_until = time.time() + 20
         self.actions.system.say("Остановил." if done else "Останавливаю.")
 
@@ -527,6 +604,9 @@ class Assistant:
             self.playing = False
 
     def sure(self, command):
+        return self.sure_without_skills(command) or self.skills.mine(command) or self.does_more(command)
+
+    def sure_without_skills(self, command):
         """Точно ли это команда, которую помощник умеет выполнять."""
         if re.match(r"(?:открой|зайди|зайди в|перейди в) \S{3,}", command) and self.inside.messenger():
             return True  # Телеграм перед глазами: это название чата
@@ -903,7 +983,7 @@ class Assistant:
             return True
         if command in self.phrases or MEANT.match(command) or self.wants_track(command) and (items.parse(command) or "следующ" in command):
             return True
-        if self.saved.mine(command) or self.song_named(command):
+        if self.saved.mine(command) or self.song_named(command) or self.skills.mine(command) or self.does_more(command):
             return True
         if self.inside.plan(command) or self.last_item and AGAIN.match(command):
             return True
@@ -1023,7 +1103,7 @@ def listen(assistant):
             ensure_ascii=False))
 
     def words():
-        return understand.hints(assistant.wake, list(assistant.saved.items) + list(assistant.aliases), assistant.desktop_first())
+        return understand.hints(assistant.wake, list(assistant.skills.known) + list(assistant.saved.items) + list(assistant.aliases), assistant.desktop_first())
 
     def callback(data, frames, when, status):
         audio.put(None if voice.busy() else bytes(data))  # свою речь не слушаем
@@ -1059,14 +1139,24 @@ def listen(assistant):
                     peaks = None
             if assistant.hushed and assistant.waiting_until < time.time() and not waiter.since:
                 assistant.unhush()  # команды так и не было
-            chunks = (chunks + [data])[-60:]
+            chunks = (chunks + [data])[-120 if assistant.dictation.on else -60:]
             ended = recognizer.AcceptWaveform(data)
             early = False
             if not ended:
                 early = waiter.ready(json.loads(recognizer.PartialResult()).get("partial", ""), len(chunks))
+            if assistant.dictation.on:
+                early = len(chunks) >= 110  # длинную речь записываем частями
             if ended or early:
                 text = json.loads(recognizer.FinalResult() if early else recognizer.Result()).get("text", "")
                 waiter.reset()
+                if assistant.dictation.on:
+                    pair = assistant.ear.hear(chunks, rate, []) if chunks and text else None
+                    text = pair[1] if pair and pair[1] else text
+                    if text:
+                        print("Записал:", text)
+                        assistant.handle(text)
+                    chunks = []
+                    continue
                 if assistant.ear.ready and chunks and (text or max(map(abs, array.array("h", b"".join(chunks)))) > 1500):
                     text = choose(assistant, text, assistant.ear.hear(chunks, rate, words()))
                 if text:
@@ -1092,7 +1182,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "14"
+VERSION = "15"
 
 
 def only_one():
