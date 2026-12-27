@@ -31,6 +31,8 @@ for _i, _w in enumerate("перв втор трет четверт пят шес
                         "пятнадцат шестнадцат семнадцат восемнадцат девятнадцат двадцат".split(), 1):
     ORDER[_w] = _i
 ORDER["тридцат"] = 30
+NUMBERED = re.compile(r"\bпапку (?:под )?номер (.+)$|\bномер (.+)$")
+BROWSER_WORDS = set("гугл гугле гугла хром хроме браузер браузере интернет интернете сайт новую вкладку через".split())
 TRACK = re.compile(r"\b(?:музык|песн|трек|файл|видео|клип|ролик)")
 MEANT = re.compile(r"^(?:это значит|это означает|я имел в виду|имел в виду) (?:что )?(?:ты должен |надо |нужно )?(.+)$")
 FOLDER = re.compile(r"^открой (?:мне )?(?:мою )?папку (.+)$")
@@ -164,6 +166,9 @@ def resolve(target, programs, aliases):
     for size in range(len(words) - 1, 0, -1):
         for i in range(len(words) - size, -1, -1):
             part = " ".join(words[i:i + size])
+            rest = words[:i] + words[i + size:]
+            if any(w not in BROWSER_WORDS for w in rest):
+                continue  # «музыка без интернета» это не «интернет»
             if len(part) > 3 and difflib.get_close_matches(part, list(aliases), n=1, cutoff=0.85):
                 return resolve(part, programs, aliases)
     return []
@@ -223,6 +228,8 @@ class Assistant:
         self.restart = False
         self.last_unknown = ""
         self.last_folder = ""
+        self.listed = []  # папки, показанные списком с номерами
+        self.last_said = ""
         self.follow_until = 0
         self.playing = False  # мы включили музыку или видео
         self.hushed = False  # звук временно заглушён, чтобы расслышать команду
@@ -278,8 +285,21 @@ class Assistant:
         if command == "исправь свои ошибки":
             return self.fix()
         if command == "почему не вышло":
-            self.actions.system.say(self.actions.problem or "Всё, что вы просили, получилось. Скажите, что сделать.")
+            self.actions.system.say(self.actions.problem or (
+                "Наверное, я неправильно расслышал. Я услышал: " + self.last_said if self.last_said else "Скажите, что сделать."))
             return True
+        self.last_said, self.actions.problem = said, ""
+        if command == "покажи папки":
+            return self.list_folders()
+        numbered = NUMBERED.search(said)
+        if numbered and self.listed:
+            number = places.digits(numbered.group(1) or numbered.group(2)).split()[0]
+            index = int(number) if number.isdigit() else self.ordinal(number)
+            if 0 < index <= len(self.listed):
+                return self.show_folder(self.listed[index - 1], "", opener)
+        path = self.said_folder(said, command)
+        if path:
+            return self.show_folder(path, said, opener)
         if self.track(command, opener):
             return True
         folder = FOLDER.match(command)
@@ -361,7 +381,7 @@ class Assistant:
 
     def sure(self, command):
         """Точно ли это команда, которую помощник умеет выполнять."""
-        if self.wants_track(command):
+        if self.wants_track(command) or (self.listed and NUMBERED.search(command)):
             return True
         known, exact = understand.canon(command)
         if not exact:
@@ -375,6 +395,77 @@ class Assistant:
                         or self.actions.music_like(known))
         return True
 
+    @staticmethod
+    def ordinal(word):
+        stem = re.sub(r"(?:ую|ой|ый|ий|ью|ое|ье|ая|ья)$", "", word)
+        return ORDER.get(stem, 0) if stem != word else 0
+
+    def all_folders(self):
+        known = dict(self.folders)
+        known.update(places.common())
+        known.update(places.near())
+        return known
+
+    def list_folders(self, speak=True):
+        """Папки с номерами: так откроется и та, чьё название он не может расслышать."""
+        inside = places.children(places.real(self.last_folder)) if self.last_folder else []
+        self.listed = (inside or [p for top in places.desktops() for p in places.children(top)])[:60]
+        for i, path in enumerate(self.listed, 1):
+            print("  %d. %s" % (i, os.path.basename(path)))
+        self.follow_until = time.time() + 30
+        if speak:
+            self.actions.system.say("Список на экране. Скажите: открой папку номер, и число."
+                                    if self.listed else "Папок не вижу.")
+        return True
+
+    def search_folder(self, name, opener):
+        """Папки нет среди известных: ищем по всему диску в фоне."""
+        path = places.search_disk(name, translit)
+        if path:
+            self.folders[places.norm(os.path.basename(path))] = path
+            self.show_folder(path, "", opener)
+            return
+        self.actions.problem = "Я искал папку «%s» по всему диску и не нашёл. Возможно, я неправильно расслышал название." % name
+        self.last_folder = ""
+        self.list_folders(speak=False)
+        self.follow_until = time.time() + 30
+        self.actions.system.say("Не нашёл папку " + name + (". Скажите: открой папку номер, и число из списка." if self.listed else ""))
+        self.remember("открой папку " + name)
+
+    def closable(self, target):
+        """Есть ли что закрывать под таким названием. Если нет, фразу стоит переслушать."""
+        target = " ".join(w for w in target.split() if w not in ("мне", "программу", "окно", "папку", "вкладку"))
+        if not target or target.startswith("все"):
+            return True
+        names = list(self.actions.close_map) + ["ютуб", "браузер", "гугл", "гугл хром", "инстаграм", "тик ток"]
+        if difflib.get_close_matches(target, names, 1, 0.8):
+            return True
+        return any(score(target, norm(part)) >= 0.75 for w in self.actions.system.windows() for part in (w[1], w[2]))
+
+    def said_folder(self, said, command):
+        """Папка, если во фразе просят её открыть, даже так: «на рабочем столе есть папка музыка, открой её»."""
+        words = said.split()
+        if not re.search(r"\b(?:откр|зайд|включ|постав|запуст)", said) or re.search(r"\b(?:ю ?т[ую]б|когда я)", said):
+            return None
+        if command in self.aliases or command.replace("открой ", "", 1) in self.aliases:
+            return None
+        asked = any(w.startswith("папк") for w in words)
+        if not asked and len(words) < 3:
+            return None
+        return places.match(" ".join(w for w in words if w != self.wake), self.all_folders(), translit, strict=not asked)
+
+    def show_folder(self, path, command, opener):
+        self.last_folder = path
+        self.follow_until = time.time() + 15
+        number = self.wants_track(command)
+        if not number and re.search(r"\b(?:включ|постав)", command):
+            number = 1
+        if number:
+            return self.track(command, opener, number)
+        print("Папка:", path)
+        self.actions.system.say("Открываю папку." if opener([path]) else "Не получилось открыть папку.")
+        return True
+
     def wants_track(self, command):
         """Номер песни или файла в открытой папке: «включи здесь десятую песню». 0, если это не о том."""
         words = command.split()
@@ -386,14 +477,14 @@ class Assistant:
         for word in words:
             if word.isdigit() and 0 < int(word) < 1000:
                 return int(word)
-            stem = re.sub(r"(?:ую|ой|ый|ий|ью|ое|ье|ая|ья)$", "", word)
-            if stem != word and stem in ORDER:
+            value = self.ordinal(word)
+            if value:
                 tens = {"двадцать": 20, "тридцать": 30}
-                return ORDER[stem] + max([tens.get(w, 0) for w in words] if ORDER[stem] < 10 else [0])
+                return value + max([tens.get(w, 0) for w in words] if value < 10 else [0])
         return 1 if place and TRACK.search(command) and any(w in understand.CONTEXT for w in words) else 0
 
-    def track(self, command, opener):
-        number = self.wants_track(command)
+    def track(self, command, opener, number=0):
+        number = number or self.wants_track(command)
         if not number:
             return False
         say = self.actions.system.say
@@ -401,7 +492,7 @@ class Assistant:
         if not folder:
             say("Сначала скажите: открой папку, и её название.")
             return True
-        files = places.media(folder)
+        files = places.media(places.real(folder))
         if number > len(files):
             self.actions.problem = "В этой папке песен и видео: %d." % len(files)
             say("В папке их только %d." % len(files) if files else "В этой папке нет песен и видео.")
@@ -416,26 +507,24 @@ class Assistant:
             targets = [t for t in resolve(name, {}, self.aliases) if os.path.isdir(t)]
         if not targets and difflib.SequenceMatcher(None, name, self.wake).ratio() >= 0.8:
             targets = [HERE]
-        best = best_program(name, self.folders, 0.72)
+        known = self.all_folders()
+        best = best_program(name, known, 0.75)
         if not targets and best:
-            targets = [self.folders[best]]
-        if targets and opener(targets):
-            self.last_folder = targets[0]
-            self.follow_until = time.time() + 15
-            self.actions.system.say("Открываю.")
-        else:
-            self.actions.problem = "Папки с похожим названием я не нашёл. Назовите её так, как она подписана."
-            self.actions.system.say("Не нашёл папку " + name)
-            self.remember("открой папку " + name)
+            targets = [known[best]]
+        if targets:
+            return self.show_folder(targets[0], "", opener)
+        self.actions.system.say("Ищу по всему диску.")
+        threading.Thread(target=self.search_folder, args=(name, opener), daemon=True).start()
         return True
 
     def index(self):
         """Собирает в фоне программы, игры, папки и файлы, чтобы не задерживать запуск."""
         try:
+            self.folders = places.near()
+            self.files = places.desktop_files()
             for found in (store_apps(), places.steam_games()):
                 for name, target in found.items():
                     self.programs.setdefault(name, target)
-            self.files = places.desktop_files()
             self.folders = places.folders()
         except Exception as error:
             print("Не всё нашёл на диске:", error)
@@ -486,8 +575,12 @@ class Assistant:
         if command in self.phrases or MEANT.match(command) or self.wants_track(command):
             return True
         command, known = understand.canon(command)
-        if FOLDER.match(command):
+        if self.said_folder(command, command) or NUMBERED.search(command):
             return True
+        if FOLDER.match(command):
+            return bool(best_program(FOLDER.match(command).group(1), self.all_folders(), 0.75))
+        if command.startswith("закрой "):
+            return self.closable(command[7:])
         if command in self.aliases:
             return True
         verb, target = parse(command)
@@ -539,6 +632,15 @@ class Waiter:
         return length >= 60  # пятнадцать секунд без обращения: начинаем слушать заново
 
 
+def key_pressed():
+    """F9: слушать команду без имени, когда музыка громкая."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x78) & 0x8001)
+    except AttributeError:
+        return False
+
+
 def microphone_check(peaks):
     if max(peaks) < 300:
         print("ВНИМАНИЕ: микрофон почти ничего не слышит. Проверьте, что он включён в настройках звука Windows.")
@@ -560,7 +662,9 @@ def listen(assistant):
 
     def careful():
         names = [n for n in assistant.aliases if all(c.isalpha() or c == " " for c in n)]
-        return KaldiRecognizer(model, rate, json.dumps(understand.grammar(assistant.wake, names), ensure_ascii=False))
+        return KaldiRecognizer(model, rate, json.dumps(
+            understand.grammar(assistant.wake, names, [n for n in assistant.all_folders() if all(c.isalpha() or c == " " for c in n)][:1500]),
+            ensure_ascii=False))
 
     def callback(data, frames, when, status):
         audio.put(None if voice.busy() else bytes(data))  # свою речь не слушаем
@@ -569,8 +673,18 @@ def listen(assistant):
     waiter = Waiter(assistant)
     with sd.RawInputStream(samplerate=rate, blocksize=rate // 4, dtype="int16", channels=1, callback=callback):
         print("Готов. Скажите: «%s, открой телеграм»" % assistant.wake.capitalize())
+        print("Если играет громкая музыка: нажмите F9 и скажите команду без имени.")
         while True:
             data = audio.get()
+            if key_pressed() and time.time() > assistant.waiting_until - 13:
+                print("Слушаю команду (F9)...")
+                assistant.waiting_until = time.time() + 15
+                assistant.playing = True
+                assistant.hush()
+                recognizer.Reset()
+                chunks = []
+                waiter.reset()
+                continue
             if data is None:
                 if chunks:
                     chunks = []
@@ -613,7 +727,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "7"
+VERSION = "8"
 
 
 def only_one():

@@ -33,6 +33,7 @@ HELP_SCREEN = """
   найди в интернете рецепт плова / найди на ютубе психология
   как компьютер / сколько места на диске / сделай скриншот
   когда я скажу танки открой калькулятор   (выучит новую команду)
+  открой папку <любое название> / покажи папки / открой папку номер три
   открой папку музыка / включи здесь десятую песню / закрой папку
   поставь музыку (с ютуба) / закрой ютуб / закрой лишние программы
   исправь свои ошибки   (сам скачает исправленную версию)
@@ -160,7 +161,7 @@ class Actions:
         say = self.system.say
         was_folder = "папку" in words
         words = [w for w in words if w not in ("программу", "приложение", "игру", "мне", "пожалуйста", "папку", "вкладку",
-                                               "сайт", "файл", "в", "на", "браузере")]
+                                               "сайт", "файл", "в", "на")]
         target = " ".join(words)
         if not target and was_folder:
             folders = [w[0] for w in self.system.windows() if w[2].lower() == "explorer.exe"]
@@ -183,6 +184,8 @@ class Actions:
             say("Точно закрыть все? Скажите: да.")
             return
         site = difflib.get_close_matches(target, list(SITES), n=1, cutoff=0.75)
+        for word in words:
+            site = site or (difflib.get_close_matches(word, list(SITES), n=1, cutoff=0.85) if len(word) > 3 else [])
         if site:
             def fits(title):
                 return SITES[site[0]] in tab_title(title)
@@ -197,7 +200,8 @@ class Actions:
                     self.system.close(hwnd)
                     say("Закрываю окно.")
                     return
-        if target in ("браузер", "интернет", "гугл", "хром"):
+        if not site and any(difflib.get_close_matches(w, ("браузер", "интернет", "гугл", "хром", "хрома", "храм", "кром"), 1, 0.75)
+                            for w in words):
             found = [w[0] for w in self.system.windows() if w[2].lower() in BROWSERS]
             for hwnd in found:
                 self.system.close(hwnd)
@@ -248,6 +252,8 @@ class Actions:
         on_youtube = ON_YOUTUBE.search(text)
         text = " ".join(ON_YOUTUBE.sub(" ", text).split())
         text = re.sub(r"^(?:поищи|поискай|ищи|найти|включи|сыграй|запусти) ", "найди ", text)
+        if "папк" in text or "без интер" in text:
+            return False
         play = " и поставь" in text or " и включи" in text or text.startswith("поставь")
         text = re.sub(r" и (?:поставь|включи|открой).*$", "", text)
         text = re.sub(r" (?:любую|любое|какую нибудь)$", "", text)
@@ -267,7 +273,7 @@ class Actions:
         return True
 
     def music_like(self, command):
-        return bool(MUSIC.match(command) or ON_YOUTUBE.search(command))
+        return "папк" not in command and "без интер" not in command and bool(MUSIC.match(command) or ON_YOUTUBE.search(command))
 
     def search(self, question):
         self.system.open("https://www.google.com/search?q=" + urllib.parse.quote(question))
