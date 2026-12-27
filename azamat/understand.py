@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Понимает команду, даже если она сказана другими словами или расслышана с ошибкой."""
 import difflib
+import re
 
 # главная фраза: как ещё её могут сказать
 PHRASES = {
@@ -62,7 +63,7 @@ VERBS = {
     "напомни": "напомнить напоминай напомните",
     "проверь": "проверить проверяй",
 }
-LEAD = ("ну", "а", "и", "э", "эй", "так", "слушай", "короче", "можешь", "можно", "пожалуйста", "типа", "мне", "ка",
+LEAD = ("теперь", "потом", "еще", "ну", "а", "и", "э", "эй", "так", "слушай", "короче", "можешь", "можно", "пожалуйста", "типа", "мне", "ка",
         "ладно", "сейчас", "хочу", "надо", "давай", "ты")
 TAIL = ("пожалуйста", "ну", "давай", "быстро", "быстрее", "короче", "блин", "сейчас")
 TALK = ("скажи", "расскажи", "подскажи", "ответь")
@@ -96,8 +97,37 @@ def fixed(text, cutoff=0.84):
     return found if best >= cutoff else None
 
 
+CONTEXT = {"здесь", "там", "тут", "отсюда", "оттуда"}
+# слова, которые в «закрой папку, которая открыта на рабочем столе» ничего не называют
+EMPTY = set("на в с из рабочем рабочий стол столе экране папку папка папки которая которую который которое одна одну один "
+            "открыта открыт открыто открытую открытая эту это эта мне сейчас там здесь у меня".split())
+
+
+def intent(text):
+    """Узнаёт смысл длинной живой фразы по главным словам."""
+    def has(pattern):
+        return re.search(r"\b(?:%s)" % pattern, text)
+    if has("исправ|почин|обнов") and has("ошиб|себя|обновл|сво[ие]") or has("скач") and has("нужно|себе|обновл|верси|сам\\b"):
+        return "исправь свои ошибки"
+    if text.startswith("что ты должен"):
+        return None
+    if "без интернета" in text and has("работа|можешь|умеешь"):
+        return "работаешь без интернета"
+    if has("почему") and has("не (?:наш|откр|закр|пон|сдел|включ|постав|смог|мож|работ|отвеч)|ничего"):
+        return "почему не вышло"
+    if has("закр|выключи|убери"):
+        keep = re.search(r"\bкроме (.+)$", text)
+        if keep and has("все|лишн|остальн|программ"):
+            return "закрой все кроме " + keep.group(1)
+        if has("лишн"):
+            return "закрой все кроме"
+        if has("папк") and not [w for w in text.split() if w not in EMPTY and not w.startswith("закр")]:
+            return "закрой папку"
+    return None
+
+
 def strip(words):
-    while len(words) > 1 and words[0] in LEAD:
+    while len(words) > 1 and words[0] in LEAD and words[:2] != ["теперь", "тебя"]:
         words = words[1:]
     while len(words) > 1 and words[-1] in TAIL:
         words = words[:-1]
@@ -112,6 +142,10 @@ def canon(command):
     whole = fixed(command)
     if whole:
         return whole, True
+    if not command.startswith("когда "):
+        meaning = intent(command)
+        if meaning:
+            return meaning, True
     words = strip(command.split())
     whole = fixed(" ".join(words))
     if whole:

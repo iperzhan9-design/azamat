@@ -23,6 +23,7 @@ ENGINE_URL = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/pi
 VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/{0}/medium/ru_RU-{0}-medium.onnx"
 _lock = threading.Lock()
 _piper = None
+_used = 0.0
 _broken = False
 _quiet_after = 0.0
 
@@ -136,6 +137,17 @@ def stop():
         process.wait()
 
 
+def idle_watch():
+    """Через три минуты тишины выгружает живой голос из памяти: на слабом компьютере она нужнее."""
+    while True:
+        time.sleep(30)
+        if _piper and time.time() - _used > 180 and _lock.acquire(blocking=False):
+            try:
+                stop()
+            finally:
+                _lock.release()
+
+
 def _reader(process, lines):
     for line in process.stdout:
         lines.put(line)
@@ -156,6 +168,8 @@ def _start():
 
 def make_wav(text):
     """True, если Piper сделал звук. Причину неудачи пишет в voice_log.txt."""
+    global _used
+    _used = time.time()
     wav = os.path.join(FOLDER, "say.wav")
     code = None
     try:

@@ -14,9 +14,8 @@ def disk_free_gb():
 
 def advice(memory, free_gb):
     tips = []
-    if memory >= 85:
-        tips.append("Память занята на %d процентов, компьютер может тормозить. "
-                    "Советую закрыть лишние программы и вкладки в браузере." % memory)
+    if memory >= 92:
+        tips.append("Память занята на %d процентов. Закройте лишние вкладки или скажите: закрой лишние программы." % memory)
     if free_gb < 10:
         tips.append("На диске осталось всего %d гигабайт. Советую очистить корзину и загрузки." % free_gb)
     return " ".join(tips)
@@ -38,7 +37,7 @@ def watch(say):
         while True:
             try:
                 tip = advice(extras.memory_percent(), disk_free_gb())
-                if tip and time.time() - last > 1800:
+                if tip and time.time() - last > 7200:
                     say(tip)
                     last = time.time()
             except (OSError, AttributeError):

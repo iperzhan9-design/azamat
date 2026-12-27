@@ -33,7 +33,8 @@ HELP_SCREEN = """
   найди в интернете рецепт плова / найди на ютубе психология
   как компьютер / сколько места на диске / сделай скриншот
   когда я скажу танки открой калькулятор   (выучит новую команду)
-  открой папку загрузки / поставь музыку / закрой ютуб
+  открой папку музыка / включи здесь десятую песню / закрой папку
+  поставь музыку (с ютуба) / закрой ютуб / закрой лишние программы
   исправь свои ошибки   (сам скачает исправленную версию)
   это значит открой ютуб   (сказать сразу после «не понял»)
   выключи компьютер / выключись
@@ -45,6 +46,8 @@ TALK = {
     "спасибо": "Пожалуйста.",
     "как тебя зовут": "Меня зовут Азамат. Я ваш помощник на этом компьютере.",
     "ты меня слышишь": "Да, я вас слышу.",
+    "работаешь без интернета": "Да. Без интернета я открываю и закрываю программы и папки, включаю музыку с компьютера, "
+                               "говорю время и помню дела. Интернет нужен для ютуба, поиска и обновлений.",
 }
 KEYS = {  # фраза: (клавиши Windows, сколько раз)
     "громче": ([0xAF], 5), "сделай громче": ([0xAF], 5),
@@ -151,12 +154,23 @@ class Actions:
         self.system = system
         self.close_map = close_map
         self.pending = None  # (что подтвердить, до какого времени)
+        self.problem = ""  # почему не вышла прошлая команда
 
     def close(self, words):
         say = self.system.say
+        was_folder = "папку" in words
         words = [w for w in words if w not in ("программу", "приложение", "игру", "мне", "пожалуйста", "папку", "вкладку",
                                                "сайт", "файл", "в", "на", "браузере")]
         target = " ".join(words)
+        if not target and was_folder:
+            folders = [w[0] for w in self.system.windows() if w[2].lower() == "explorer.exe"]
+            if folders:
+                self.system.close(folders[0])  # первая в списке та, что сверху
+            say("Закрываю папку." if folders else "Открытых папок не вижу.")
+            return
+        if words[:2] == ["все", "кроме"]:
+            self.close_except(words[2:])
+            return
         if target in ("", "это", "эту", "окно", "это окно"):
             hwnd = self.system.active()
             if hwnd:
@@ -201,7 +215,32 @@ class Actions:
                 found.append(hwnd)
         for hwnd in found:
             self.system.close(hwnd)
+        if not found and len(words) > 1:  # в конец могли попасть лишние слова, например из песни
+            self.close(words[:-1])
+            return
+        if not found:
+            self.problem = "Среди открытых окон нет похожего названия. Скажите: закрой окно, и я закрою то, что сверху."
         say("Закрываю." if found else "Не нашёл открытую программу " + target)
+
+    def close_except(self, keep):
+        """«Закрой лишние программы, кроме ...»: сначала называет, что закроет, и переспрашивает."""
+        say = self.system.say
+        keep = [w for w in keep if w not in ("программы", "программу", "и", "меня", "вкладки", "окна")]
+        saved = SITES.get(" ".join(keep), "")
+        hwnds, names = [], []
+        for hwnd, title, exe in self.system.windows():
+            name = os.path.splitext(exe)[0]
+            own = "claude" in (title + exe).lower()
+            asked = any(self.score(w, norm_title(part)) >= 0.75 for w in keep for part in (title, name) if len(w) > 2)
+            if own or asked or (saved and saved in title.lower()):
+                continue
+            hwnds.append(hwnd)
+            names.append("папку" if exe.lower() == "explorer.exe" else name)
+        if not hwnds:
+            say("Лишних программ не вижу.")
+            return
+        self.pending = (tuple(hwnds), time.time() + 25)
+        say("Закрою: " + ", ".join(sorted(set(names))) + ". Точно? Скажите: да.")
 
     def music(self, command):
         """«поставь музыку», «поставь песню ...», «на ютубе найди ... и поставь»: включает первый ролик."""
@@ -211,6 +250,7 @@ class Actions:
         text = re.sub(r"^(?:поищи|поискай|ищи|найти|включи|сыграй|запусти) ", "найди ", text)
         play = " и поставь" in text or " и включи" in text or text.startswith("поставь")
         text = re.sub(r" и (?:поставь|включи|открой).*$", "", text)
+        text = re.sub(r" (?:любую|любое|какую нибудь)$", "", text)
         found = MUSIC.match(text)
         if found:
             query = (found.group(1) + " " + found.group(2)) if found.group(2) else "популярная музыка"
@@ -241,7 +281,11 @@ class Actions:
             args, until = self.pending
             self.pending = None
             if time.time() < until and command in ("да", "подтверждаю"):
-                if args == "close all":
+                if isinstance(args, tuple):
+                    for hwnd in args:
+                        self.system.close(hwnd)
+                    say("Закрываю.")
+                elif args == "close all":
                     for window in self.system.windows():
                         self.system.close(window[0])
                     say("Закрываю всё.")

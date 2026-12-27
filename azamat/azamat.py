@@ -26,7 +26,13 @@ from actions import Actions, System
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERBS = ("открой", "открыть", "зайди", "зайти", "запусти", "запустить", "включи", "включить")
 FILLERS = ("в", "во", "на", "мне", "игру", "игра", "программу", "приложение", "пожалуйста", "так", "а", "ну")
-MEANT = re.compile(r"^(?:это значит|это означает|я имел в виду|имел в виду) (.+)$")
+ORDER = {}
+for _i, _w in enumerate("перв втор трет четверт пят шест седьм восьм девят десят одиннадцат двенадцат тринадцат четырнадцат "
+                        "пятнадцат шестнадцат семнадцат восемнадцат девятнадцат двадцат".split(), 1):
+    ORDER[_w] = _i
+ORDER["тридцат"] = 30
+TRACK = re.compile(r"\b(?:музык|песн|трек|файл|видео|клип|ролик)")
+MEANT = re.compile(r"^(?:это значит|это означает|я имел в виду|имел в виду) (?:что )?(?:ты должен |надо |нужно )?(.+)$")
 FOLDER = re.compile(r"^открой (?:мне )?(?:мою )?папку (.+)$")
 QUESTIONS = ("кто", "что", "где", "когда", "почему", "зачем", "как", "какой", "какая", "какое", "какие", "сколько",
              "расскажи", "объясни", "скажи", "посоветуй")
@@ -216,6 +222,10 @@ class Assistant:
         self.flush = False
         self.restart = False
         self.last_unknown = ""
+        self.last_folder = ""
+        self.follow_until = 0
+        self.playing = False  # мы включили музыку или видео
+        self.hushed = False  # звук временно заглушён, чтобы расслышать команду
         self.phrases = config.get("phrases", {})
         self.folders, self.files = {}, {}
         self.brain = Brain(config.get("owner", ""))
@@ -235,7 +245,10 @@ class Assistant:
             self.talk(lambda say: self.brain.handle(command, say) or self.brain.reply(command, say))
             return True
         if not woke and time.time() > self.waiting_until:
-            return True
+            # сразу после команды можно продолжить без имени, но только понятной командой
+            if time.time() > self.follow_until or "клауд" in command or not self.sure(command):
+                return True
+        self.follow_until = 0
         if not command:
             if woke:
                 self.waiting_until = time.time() + 15
@@ -250,12 +263,25 @@ class Assistant:
             return True
         said = command
         meant = MEANT.match(command)
-        if meant and self.last_unknown:
-            self.teach(self.last_unknown, meant.group(1))
+        if meant:
+            if not self.sure(meant.group(1)):
+                self.actions.system.say("Эту команду я тоже не знаю. Скажите: что ты умеешь.")
+                return True
+            if self.last_unknown and understand.canon(meant.group(1))[0] != "исправь свои ошибки":
+                self.teach(self.last_unknown, meant.group(1))
             return self.handle(self.wake + " " + meant.group(1), opener)
+        again = self.phrases.get(command)
+        if again and not self.sure(again):
+            del self.phrases[command]  # раньше запомнил непонятное значение, забываем
         command, _ = understand.canon(self.phrases.get(command, command))
+        self.note_playing(command)
         if command == "исправь свои ошибки":
             return self.fix()
+        if command == "почему не вышло":
+            self.actions.system.say(self.actions.problem or "Всё, что вы просили, получилось. Скажите, что сделать.")
+            return True
+        if self.track(command, opener):
+            return True
         folder = FOLDER.match(command)
         if folder:
             return self.open_folder(folder.group(1), opener)
@@ -266,7 +292,9 @@ class Assistant:
             return False
         if learn.handle(self, command, resolve) or self.actions.handle(command):
             if self.actions.pending:
-                self.waiting_until = time.time() + 20  # ответить «да» можно без имени
+                self.waiting_until = time.time() + 25  # ответить «да» можно без имени
+            elif not self.actions.music_like(command):
+                self.follow_until = time.time() + 10
             return True
         if command in ("да", "нет"):
             return True
@@ -296,7 +324,10 @@ class Assistant:
                     break
         if targets and opener(targets):
             self.actions.system.say("Открываю.")
+            self.follow_until = time.time() + 10
         else:
+            self.actions.problem = ("Я искал «%s» среди программ, игр и папок и не нашёл похожего названия. "
+                                    "Скажите название так, как оно написано на экране." % target)
             self.actions.system.say("Не нашёл " + target)
             self.remember(said)
         return True
@@ -310,6 +341,75 @@ class Assistant:
         self.last_unknown = ""
         print("Запомнил: «%s» значит «%s»" % (phrase, meaning))
 
+    def hush(self):
+        """Услышали своё имя во время музыки: выключаем звук, пока человек говорит."""
+        if self.playing and not self.hushed:
+            self.hushed = True
+            self.actions.system.press([0xAD])
+
+    def unhush(self):
+        if self.hushed:
+            self.hushed = False
+            self.actions.system.press([0xAD])
+
+    def note_playing(self, command):
+        """Помнит, играет ли сейчас то, что мы включили."""
+        if self.wants_track(command) or self.actions.music_like(command) or command in ("продолжи", "открой ютуб"):
+            self.playing = True
+        elif command == "пауза" or command.startswith("закрой"):
+            self.playing = False
+
+    def sure(self, command):
+        """Точно ли это команда, которую помощник умеет выполнять."""
+        if self.wants_track(command):
+            return True
+        known, exact = understand.canon(command)
+        if not exact:
+            return False
+        verb, target = parse(known)
+        if FOLDER.match(known):
+            return bool(best_program(FOLDER.match(known).group(1), self.folders, 0.72)
+                        or FOLDER.match(known).group(1) in self.aliases)
+        if verb and target:
+            return bool(resolve(target, self.programs, self.aliases) or best_program(target, self.folders, 0.8)
+                        or self.actions.music_like(known))
+        return True
+
+    def wants_track(self, command):
+        """Номер песни или файла в открытой папке: «включи здесь десятую песню». 0, если это не о том."""
+        words = command.split()
+        place = any(w in understand.CONTEXT for w in words) or "папк" in command
+        if not TRACK.search(command) and not place:
+            return 0
+        if " ютуб" in " " + command or not re.search(r"\b(?:включ|постав|откро|найд|запуст|сыгр)", command):
+            return 0
+        for word in words:
+            if word.isdigit() and 0 < int(word) < 1000:
+                return int(word)
+            stem = re.sub(r"(?:ую|ой|ый|ий|ью|ое|ье|ая|ья)$", "", word)
+            if stem != word and stem in ORDER:
+                tens = {"двадцать": 20, "тридцать": 30}
+                return ORDER[stem] + max([tens.get(w, 0) for w in words] if ORDER[stem] < 10 else [0])
+        return 1 if place and TRACK.search(command) and any(w in understand.CONTEXT for w in words) else 0
+
+    def track(self, command, opener):
+        number = self.wants_track(command)
+        if not number:
+            return False
+        say = self.actions.system.say
+        folder = self.last_folder or self.folders.get("music", "")
+        if not folder:
+            say("Сначала скажите: открой папку, и её название.")
+            return True
+        files = places.media(folder)
+        if number > len(files):
+            self.actions.problem = "В этой папке песен и видео: %d." % len(files)
+            say("В папке их только %d." % len(files) if files else "В этой папке нет песен и видео.")
+        elif opener([files[number - 1]]):
+            print("Включаю:", os.path.basename(files[number - 1]))
+            say("Включаю.")
+        return True
+
     def open_folder(self, name, opener):
         targets = []
         if name in self.aliases:
@@ -320,8 +420,11 @@ class Assistant:
         if not targets and best:
             targets = [self.folders[best]]
         if targets and opener(targets):
+            self.last_folder = targets[0]
+            self.follow_until = time.time() + 15
             self.actions.system.say("Открываю.")
         else:
+            self.actions.problem = "Папки с похожим названием я не нашёл. Назовите её так, как она подписана."
             self.actions.system.say("Не нашёл папку " + name)
             self.remember("открой папку " + name)
         return True
@@ -358,8 +461,10 @@ class Assistant:
         return True
 
     def unknown(self, said):
-        self.actions.system.say("Не понял. Скажите: это значит, и нужную команду.")
+        self.actions.problem = "Я не понял слова: %s. Я знаю только простые команды, например: открой хром." % said
+        self.actions.system.say("Не понял. Скажите проще, например: открой хром.")
         print("Не понял:", said)
+        print("Можно научить: «Азамат, это значит открой ютуб»")
         self.remember(said)
 
     def remember(self, said):
@@ -378,7 +483,7 @@ class Assistant:
             return True  # говорили не с нами
         if not command or self.brain.chatting:
             return True
-        if command in self.phrases or MEANT.match(command):
+        if command in self.phrases or MEANT.match(command) or self.wants_track(command):
             return True
         command, known = understand.canon(command)
         if FOLDER.match(command):
@@ -411,6 +516,29 @@ def second_try(make, chunks, assistant, text):
     return text
 
 
+class Waiter:
+    """Когда играет музыка, тишины нет и конец фразы не слышен. Тогда сами решаем, что команда сказана."""
+
+    def __init__(self, assistant):
+        self.assistant = assistant
+        self.reset()
+
+    def reset(self):
+        self.last, self.same, self.since = "", 0, 0
+
+    def ready(self, partial, length):
+        """Вызывается четыре раза в секунду."""
+        woke, command = split_wake(partial, self.assistant.wake)
+        if woke:
+            self.assistant.hush()
+        if woke or (command and time.time() < self.assistant.waiting_until):
+            self.since += 1
+            self.same = self.same + 1 if command == self.last else 0
+            self.last = command
+            return self.same >= 5 or self.since >= 24
+        return length >= 60  # пятнадцать секунд без обращения: начинаем слушать заново
+
+
 def microphone_check(peaks):
     if max(peaks) < 300:
         print("ВНИМАНИЕ: микрофон почти ничего не слышит. Проверьте, что он включён в настройках звука Windows.")
@@ -438,6 +566,7 @@ def listen(assistant):
         audio.put(None if voice.busy() else bytes(data))  # свою речь не слушаем
 
     chunks, peaks = [], []
+    waiter = Waiter(assistant)
     with sd.RawInputStream(samplerate=rate, blocksize=rate // 4, dtype="int16", channels=1, callback=callback):
         print("Готов. Скажите: «%s, открой телеграм»" % assistant.wake.capitalize())
         while True:
@@ -452,13 +581,27 @@ def listen(assistant):
                 if len(peaks) >= 60:  # первые 15 секунд
                     microphone_check(peaks)
                     peaks = None
+            if assistant.hushed and assistant.waiting_until < time.time() and not waiter.since:
+                assistant.unhush()  # команды так и не было
             chunks = (chunks + [data])[-60:]
-            if recognizer.AcceptWaveform(data):
-                text = json.loads(recognizer.Result()).get("text", "")
+            ended = recognizer.AcceptWaveform(data)
+            early = False
+            if not ended:
+                early = waiter.ready(json.loads(recognizer.PartialResult()).get("partial", ""), len(chunks))
+            if ended or early:
+                text = json.loads(recognizer.FinalResult() if early else recognizer.Result()).get("text", "")
+                waiter.reset()
                 if text:
                     print("Услышал:", text)
                     if not assistant.clear(text):
                         text = second_try(careful, chunks, assistant, text)
+                if assistant.hushed:
+                    woke, command = split_wake(text, assistant.wake)
+                    if woke and command and not assistant.clear(text):
+                        text = assistant.wake  # после имени попали слова песни: ждём саму команду в тишине
+                    elif command:
+                        assistant.unhush()
+                if text:
                     if not assistant.handle(text):
                         assistant.brain.stop()
                         return
@@ -470,7 +613,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "6"
+VERSION = "7"
 
 
 def only_one():
@@ -513,9 +656,11 @@ def main():
     channel.watch(assistant.actions.system.say)
     health.watch(assistant.actions.system.say)
     threading.Thread(target=settled, daemon=True).start()
+    threading.Thread(target=voice.idle_watch, daemon=True).start()
     try:
         listen(assistant)
     finally:
+        assistant.unhush()
         voice.stop()
         lock.close()
     if assistant.restart:

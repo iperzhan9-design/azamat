@@ -61,6 +61,25 @@ def desktop_files(home=None):
     return found
 
 
+MEDIA = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".wma", ".aac", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv")
+
+
+def natural(name):
+    """Порядок как в Проводнике: 2 раньше 10."""
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", name.lower())]
+
+
+def media(folder):
+    """Песни и видео в папке по порядку, если их нет, то во вложенных папках."""
+    found = []
+    for top, dirs, files in os.walk(folder):
+        dirs.sort(key=natural)
+        found += [os.path.join(top, n) for n in sorted(files, key=natural) if n.lower().endswith(MEDIA)]
+        if found or top.count(os.sep) - folder.count(os.sep) > 2:
+            break
+    return found
+
+
 def steam_root():
     try:
         import winreg
