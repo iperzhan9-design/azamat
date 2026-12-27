@@ -80,9 +80,9 @@ class System:
     def press(self, keys):
         import ctypes
         for k in keys:
-            ctypes.windll.user32.keybd_event(k, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(k, 0, 1 if 0x21 <= k <= 0x28 else 0, 0)  # 1: стрелки, а не цифры справа
         for k in reversed(keys):
-            ctypes.windll.user32.keybd_event(k, 0, 2, 0)
+            ctypes.windll.user32.keybd_event(k, 0, 3 if 0x21 <= k <= 0x28 else 2, 0)
 
     def windows(self):
         return windows.visible()

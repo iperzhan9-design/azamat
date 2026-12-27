@@ -31,6 +31,8 @@ KEYS = {"энтер": [ENTER], "интер": [ENTER], "ввод": [ENTER], "пр
         "удалить букву": [8], "стереть": [8], "копировать": [0x11, 0x43], "вставить": [0x11, 0x56],
         "сохранить": [0x11, 0x53], "отменить": [0x11, 0x5A]}
 COLUMNS, ROWS = 16, 12
+HIDDEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+NOT_CHAT = ("explorer.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "browser.exe", "brave.exe")
 STOP = re.compile(r"^(?:(?:все|ну|давай) )*(?:стоп|хватит|прекрати|прекращай|остановись|останови|перестань|отмена|отмени|не ищи|не надо)"
                   r"(?: (?:поиск|искать|это|все|пожалуйста|стоп))*$")
 ROW = re.compile(r"^(?:строк\w*|строч\w*|параграф\w*|ряд\w*|пункт\w*|чат\w*|групп\w*|канал\w*|диалог\w*|сверху|списк\w*|по|счету|"
@@ -86,6 +88,7 @@ class Inside:
         self.grid_at = 0
         self.written_at = 0  # когда написали текст, который ждёт отправки
         self.app_at, self.app = 0, ""  # какой мессенджер открывали последним
+        self.account = ""  # имя аккаунта: его Телеграм пишет в заголовке, когда чат не открыт
         self.background = False  # долгий поиск идёт отдельно, чтобы услышать «стоп»
         self.worker, self.cancel = None, threading.Event()
 
@@ -132,7 +135,9 @@ class Inside:
         try:
             shown = self.system.windows()
             if app:
-                return next((w for w in shown if app in w[2].lower() or app in w[1].lower() and "chrome" not in w[2].lower()), None)
+                own = [w for w in shown if app in w[2].lower()]
+                named = [w for w in shown if app in w[1].lower() and w[2].lower() not in NOT_CHAT]  # папка «Telegram Desktop» не подходит
+                return (own + named + [None])[0]
             hwnd = self.system.active()
         except Exception:
             return None
@@ -266,9 +271,7 @@ class Inside:
         if not window:
             return None
         if app:  # Esc закрывает открытый чат, иначе поиск пойдёт внутри него
-            for _ in range(2):
-                self.system.press([ESC])
-                self.pause(0.25)
+            self.close_chat(app)
             if not self.system.front(window[0]):
                 return None
         self.system.press([0x11, 0x46])
@@ -303,19 +306,35 @@ class Inside:
             self.system.say("Открыл чат " + name)
 
     def chat_title(self, app):
-        """Название открытого сейчас чата из заголовка окна."""
+        """Название открытого сейчас чата из заголовка окна. Пусто, если чат не открыт."""
         window = self.window(app)
-        title = re.sub(r"^\(\d+\) |\s*[–—-]?\s*\(\d+\)$", "", window[1]).strip() if window else ""
+        title = HIDDEN.sub("", window[1]) if window else ""  # Телеграм окружает название невидимыми знаками
+        title = re.sub(r"^\(\d+\) ", "", title.strip())
+        title = re.sub(r"\s*[–—-]?\s*\(\d+\)$", "", title).strip()
         title = re.sub(r"\s+[–—-]\s+(?:telegram|whatsapp).*$", "", title, flags=re.I)
+        if " @ " in title:  # в Телеграме несколько аккаунтов: «чат @ аккаунт»
+            title = title.rsplit(" @ ", 1)[0].strip()
+        elif title == self.account:
+            return ""
         return "" if title.lower() in ("telegram", "whatsapp", "telegram desktop") else title
+
+    def close_chat(self, app):
+        """Закрывает открытый чат, иначе поиск пойдёт внутри него."""
+        self.account = ""
+        for step in range(4):
+            self.system.press([ESC])
+            self.pause(0.25)
+            if step and not self.chat_title(app):
+                return
+        window = self.window(app)
+        if app == "telegram" and window and " @ " not in window[1]:
+            self.account = self.chat_title(app)  # чатов уже нет, значит это имя аккаунта
 
     def open_link(self, item):
         """Открывает чат по запомненной ссылке, без поиска. None: ссылка не сработала."""
         if not self.get("telegram"):
             raise Stopped
-        for _ in range(2):  # закрываем открытый чат, чтобы увидеть название нового
-            self.system.press([ESC])
-            self.pause(0.25)
+        self.close_chat("telegram")
         if not self.a.open_with([item["to"]]):
             return None
         for _ in range(12):
@@ -365,14 +384,24 @@ class Inside:
             self.pause(1.6)  # Телеграм ищет и в интернете
             self.system.press([ENTER])
             self.pause(0.8)
-            title = self.chat_title(app)
+            title, strange = self.chat_title(app), False
+            if app == "whatsapp":  # в его заголовке названия чата нет, проверить нельзя
+                self.system.say("Открыл в Ватсапе первое, что нашёл. Проверьте, тот ли это чат. Потом скажите: напиши, и текст.")
+                return None, False
+            if not title:  # среди своих чатов нет: пробуем первую строку общего поиска Телеграма
+                self.system.press([DOWN])
+                self.pause(0.1)
+                self.system.press([ENTER])
+                self.pause(1.0)
+                title, strange = self.chat_title(app), True
             if exact_title:
                 same = 2 if title == exact_title else 1 if title and exact_title[0] == "@" else names.compare(value, title, translit)
             else:
                 same = names.compare(value, title, translit)
             if title and same:
-                self.a.saved.saw(title)
-                return title, same == 2
+                if not strange:
+                    self.a.saved.saw(title)
+                return title, same == 2 and not strange  # в чужой чат сам не отправит
         self.search(tries[0], app)
         self.found_at = time.time()
         self.a.actions.problem = "Чат с названием «%s» не открылся. Я искал: %s." % (value, ", ".join(tries))
@@ -402,21 +431,19 @@ class Inside:
     def do_result(self, number, app):
         if self.get(app):
             if app == "telegram" and time.time() - self.found_at > 120:  # поиска не было: считаем строки в списке чатов
-                for _ in range(2):
-                    self.system.press([ESC])
-                    self.pause(0.25)
+                self.close_chat(app)
                 self.system.press([0x11, 0x12, 0x24])  # Ctrl+Alt+Home: первый чат
                 for _ in range(max(number, 1) - 1):
                     self.pause(0.15)
                     self.system.press([0x12, DOWN])  # Alt+вниз: следующий чат
             else:
-                for _ in range(max(number, 1) - 1):
+                for _ in range(max(number, 1)):  # первое нажатие вниз выбирает первую строку
                     self.system.press([DOWN])
                     self.pause(0.1)
                 self.system.press([ENTER])
             self.pause(0.8)
             title = self.chat_title(app) if app else ""
-            if app and not title:
+            if app == "telegram" and not title:
                 self.system.say("Не открылось. Скажите: покажи сетку, и назовите число, куда нажать.")
                 return
             self.found_at = 0

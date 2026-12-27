@@ -1065,7 +1065,7 @@ def listen(assistant):
                     recognizer.Reset()
 
 
-VERSION = "12"
+VERSION = "13"
 
 
 def only_one():
